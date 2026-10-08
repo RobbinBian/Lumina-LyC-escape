@@ -36,6 +36,6 @@
 
 - [x] Initialize main, configure origin, and commit reviewed files.
 - [x] Authenticate with GitHub and inspect remote refs.
-- [ ] Push without force and verify matching local/remote commits.
+- [x] Push without force and verify matching local/remote commits.
 
 The initial push was rejected by GitHub email privacy protection. This new repository uses the authenticated account's GitHub noreply address; the rejected local commit was amended before publication.
