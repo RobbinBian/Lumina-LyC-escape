@@ -1,0 +1,20 @@
+--- !projections              # Ray-based projections module
+
+# fig00b showcase halo high.  Written by make_fig00b_projections.py; edit that
+# script rather than this file, it is regenerated.
+
+init_file: /home/yuanbian/orcd/pool/LyC/fig00b_proj/ics/snap111/colt_111_g340031.hdf5
+
+output_dir: /home/yuanbian/orcd/pool/LyC/fig00b_proj/output
+output_base: fig00b_proj_s111_g340031
+
+cosmological: true            # Indicates whether the simulation is cosmological
+
+# Colour is the n_H-weighted neutral fraction, opacity the H column density.
+# COLT writes both proj_xHI_nH and the weight sum proj_nH_sum for this pair.
+field_weight_pairs:
+  - [x_HI, n_H]
+
+poly_cameras: eight           # Eight optimally distributed viewing directions
+image_width_cMpc: 0.15      # Matches the 150 ckpc SPH panels
+n_pixels: 512                 # Number of image pixels

@@ -1,0 +1,22 @@
+{
+  "reference": "Smith et al. (2026), arXiv:2605.18939, Figure 9 lower panel",
+  "url": "https://arxiv.org/pdf/2605.18939",
+  "pdf_sha256": "881dccef4c5d27e5b32a5ba90bde00fb1fd5a74fe3c10127be3e9728752ff872",
+  "pdf_page": 11,
+  "quantity": "Global mass-weighted cumulative optical depth, red dashed curve",
+  "method": "PDF vector-path extraction; log(z) and linear tau tick calibration",
+  "x_fit": [
+    130.45050796106617,
+    -59.33212302224549
+  ],
+  "y_fit": [
+    -0.0005001143035555704,
+    0.13026000924675848
+  ],
+  "z_range": [
+    3.0,
+    15.0
+  ],
+  "total_tau_table1": 0.0544,
+  "amplitude_rescaled": false
+}

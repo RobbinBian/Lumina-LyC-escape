@@ -1,0 +1,8 @@
+# Versions observed in the source astro environment where available.
+numpy==1.26.4
+scipy==1.16.0
+matplotlib==3.10.5
+h5py==3.14.0
+hdf5plugin==6.0.0
+astropy==7.1.0
+PyYAML==6.0.2

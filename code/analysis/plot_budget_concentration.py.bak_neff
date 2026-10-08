@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Concentration of the LyC photon budget across the halo population.
+
+Cumulative share of the global escaped (solid) and intrinsic (dashed)
+photon rates contributed by the brightest fraction of sources, one Lorenz
+curve per snapshot, colored by redshift. Gini coefficients and
+top-percentile shares are still exported to the summary text file (quoted
+directly in the paper text) but are no longer plotted as a separate panel.
+
+Source definition matches the corrected global emissivity: top-level catalog
+rows plus outside_only rows, using Ndot_esc_corr / Ndot_int_corr (both include
+the birth-cloud factor and outside-star correction).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import h5py
+import hdf5plugin  # noqa: F401
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
+from matplotlib.cm import ScalarMappable
+from matplotlib.lines import Line2D
+from matplotlib.ticker import LogFormatterMathtext, LogLocator, MultipleLocator
+
+from lyc_plot_style import REDSHIFT_TICKS, REDSHIFT_TICK_LABELS, redshift_cmap_norm
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG_DIR = Path("/home/yuanbian/orcd/pool/LyC/catalogs_newgc")
+OUT_DIR = ROOT / "figures" / "modern_astrophysics_series"
+CACHE_DIR = ROOT / "figures" / "_intermediate_cache" / "modern_astrophysics_series"
+CACHE = CACHE_DIR / "budget_concentration_v1_dustfree_all14.npz"
+
+# 2026-08-19: extended to every usable snapshot. All 14 clear
+# _diag_vintage_crossing.py at 0.00% and _diag_gid_gaps.py finds no
+# structural gap. 126/136 are deliberately absent, they come from the
+# continuation run with an imposed uniform UVB plus self-shielding, so
+# they are not a continuation of this redshift sequence.
+SNAPS = (24, 36, 48, 57, 74, 80, 86, 92, 97, 102, 106, 111, 116, 121)
+# 2026-07-25: paper default switched to the dust-free variant (user
+# decision). fig01c (absorption channels) and fig14 (dust comparison)
+# deliberately stay on dtm -- dust is their subject.
+VARIANT = "dustfree"
+# Brightest-fraction grid for the stored cumulative-share curves.
+FRAC_GRID = np.logspace(-6.0, 0.0, 241)
+TOP_FRACTIONS = (1.0e-3, 1.0e-2, 1.0e-1)
+
+
+# Style matched to fig5_style_photon_density_catalog.pdf (2026-08-08
+# request): same STIX fonts, frame weight, tick convention, and
+# white-outlined line treatment as plot_fig5_fig6_catalog_style.py.
+FIG_BG = "white"
+PANEL_BG = "white"
+PANEL_GRID = "#e3e7ee"
+FRAME_LW = 1.45
+LINE_EDGE = "white"
+LINE_EDGE_EXTRA = 1.20
+
+
+def setup_style() -> None:
+    plt.rcParams.update(
+        {
+            "font.family": "STIXGeneral",
+            "mathtext.fontset": "stix",
+            # 2026-08-11: sized so that the rendered text matches fig06c once
+            # LaTeX scales this PDF to \columnwidth.
+            "font.size": 12.24,
+            "axes.labelsize": 13.10,
+            "xtick.labelsize": 11.26,
+            "ytick.labelsize": 11.26,
+            "legend.fontsize": 10.53,
+            "axes.linewidth": FRAME_LW,
+            "xtick.direction": "in",
+            "ytick.direction": "in",
+            "xtick.top": False,
+            "ytick.right": False,
+            "legend.frameon": False,
+            "lines.solid_capstyle": "round",
+            "lines.dash_capstyle": "round",
+            "savefig.dpi": 360,
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+        }
+    )
+
+
+def line_outline(lw: float, extra: float = LINE_EDGE_EXTRA) -> list[pe.AbstractPathEffect]:
+    return [
+        pe.Stroke(linewidth=float(lw) + float(extra), foreground=LINE_EDGE),
+        pe.Normal(),
+    ]
+
+
+def style_panel(ax: plt.Axes) -> None:
+    ax.set_facecolor(PANEL_BG)
+    ax.set_axisbelow(True)
+    ax.yaxis.grid(True, which="major", color=PANEL_GRID, lw=0.55, alpha=0.92)
+    ax.tick_params(which="both", direction="in", top=False, right=False, color="black", labelcolor="black")
+    ax.tick_params(which="major", length=5.0, width=1.10)
+    ax.tick_params(which="minor", length=2.7, width=0.78)
+    # tick_params(zorder=...) sets each Tick sub-artist's own zorder, but
+    # Axes.draw() paints the whole XAxis/YAxis container as one unit at the
+    # container's zorder, so that per-tick value never affects paint order
+    # against the data lines. The container zorder is what actually needs
+    # raising above the lines (zorder=3.0/0 for the Lorenz curves).
+    ax.xaxis.set_zorder(10)
+    ax.yaxis.set_zorder(10)
+    for spine in ax.spines.values():
+        spine.set_color("black")
+        spine.set_linewidth(FRAME_LW)
+
+
+def concentration_stats(values: np.ndarray) -> dict[str, np.ndarray | float]:
+    """Cumulative brightest-fraction shares, Gini, and top-percentile shares."""
+    vals = values[np.isfinite(values) & (values > 0.0)]
+    n = vals.size
+    vals = np.sort(vals)[::-1]  # brightest first
+    total = float(np.sum(vals))
+    cum = np.cumsum(vals) / total
+    src_frac = np.arange(1, n + 1, dtype=np.float64) / n
+    share_curve = np.interp(FRAC_GRID, src_frac, cum, left=np.nan)
+    top_shares = np.interp(TOP_FRACTIONS, src_frac, cum)
+    # Gini from the ascending Lorenz curve.
+    asc = vals[::-1]
+    lorenz = np.cumsum(asc) / total
+    gini = 1.0 - 2.0 * float(np.trapz(lorenz, dx=1.0 / n))
+    return {"share_curve": share_curve, "top_shares": top_shares, "gini": gini, "n": n}
+
+
+def build_cache(force: bool = False) -> dict[str, np.ndarray]:
+    if CACHE.exists() and not force:
+        with np.load(CACHE) as data:
+            return dict(data)
+    payload: dict[str, np.ndarray] = {"frac_grid": FRAC_GRID, "top_fractions": np.asarray(TOP_FRACTIONS)}
+    for snap in SNAPS:
+        path = CATALOG_DIR / f"ion_{snap:03d}_{VARIANT}.hdf5"
+        if not path.exists():
+            continue
+        print(f"[read] {path}", flush=True)
+        with h5py.File(path, "r") as f:
+            z = float(f.attrs["Redshift"])
+            groups = [f] + ([f["outside_only"]] if "outside_only" in f else [])
+            parts_esc, parts_int = [], []
+            for grp in groups:
+                if "Ndot_esc_corr" in grp:
+                    parts_esc.append(np.asarray(grp["Ndot_esc_corr"][:], dtype=np.float64))
+                    parts_int.append(np.asarray(grp["Ndot_int_corr"][:], dtype=np.float64))
+                else:
+                    # Legacy schema (snap024): no corrected fields. Shares and
+                    # Gini are invariant under the constant cloud factor, so
+                    # Ndot_int * f_esc is an equivalent source ranking.
+                    ndot = np.asarray(grp["Ndot_int"][:], dtype=np.float64)
+                    fesc = np.clip(np.asarray(grp["f_esc"][:], dtype=np.float64), 0.0, 1.0)
+                    parts_esc.append(ndot * fesc)
+                    parts_int.append(ndot)
+        esc = np.concatenate(parts_esc)
+        intr = np.concatenate(parts_int)
+        for label, vals in (("esc", esc), ("int", intr)):
+            stats = concentration_stats(vals)
+            payload[f"snap{snap:03d}_{label}_share_curve"] = stats["share_curve"]
+            payload[f"snap{snap:03d}_{label}_top_shares"] = stats["top_shares"]
+            payload[f"snap{snap:03d}_{label}_gini"] = np.asarray(stats["gini"])
+            payload[f"snap{snap:03d}_{label}_n"] = np.asarray(stats["n"])
+        payload[f"snap{snap:03d}_z"] = np.asarray(z)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE.with_name(f"{CACHE.stem}.tmp{CACHE.suffix}")
+    np.savez_compressed(tmp, **payload)
+    tmp.replace(CACHE)
+    print(f"[write] {CACHE}", flush=True)
+    return payload
+
+
+def plot(payload: dict[str, np.ndarray]) -> None:
+    setup_style()
+    snaps = [s for s in SNAPS if f"snap{s:03d}_z" in payload]
+    zs = {s: float(payload[f"snap{s:03d}_z"]) for s in snaps}
+    cmap, norm = redshift_cmap_norm()
+
+    # Slim top gridspec row for a horizontal colorbar, same layout
+    # convention as plot_fig5_fig6_catalog_style.py's plot_fig5() and the
+    # redesigned fig09c.
+    fig = plt.figure(figsize=(3.42, 3.15))
+    fig.patch.set_facecolor(FIG_BG)
+    gs = fig.add_gridspec(2, 1, height_ratios=[0.060, 1.0], hspace=0.0)
+    cax = fig.add_subplot(gs[0])
+    ax_c = fig.add_subplot(gs[1])
+    style_panel(ax_c)
+
+    # --- Lorenz curves of the escaped/intrinsic photon budget --------------
+    main_lw, dashed_lw = 2.0, 1.7
+    for s in sorted(snaps, key=lambda s: zs[s]):
+        color = cmap(norm(zs[s]))
+        for label, ls, lw in (("esc", "-", main_lw), ("int", "--", dashed_lw)):
+            curve = np.asarray(payload[f"snap{s:03d}_{label}_share_curve"], dtype=np.float64)
+            ax_c.plot(
+                FRAC_GRID, curve, ls=ls, lw=lw, color=color,
+                alpha=0.96 if ls == "--" else 1.0,
+                path_effects=line_outline(lw, extra=1.05 if ls == "--" else 1.15),
+                zorder=3.0,
+            )
+
+    ax_c.axvline(1.0e-2, color="0.55", lw=0.9, ls=":", zorder=0)
+    ax_c.set_xscale("log")
+    ax_c.set_xlim(8.0e-6, 1.0)
+    ax_c.set_ylim(0.0, 1.0)
+    ax_c.set_xlabel(r"$\mathrm{Brightest\ Fraction\ of\ Sources}$")
+    ax_c.set_ylabel(r"$\mathrm{Cumulative\ Photon\ Share}$")
+    # Pinned explicitly: LogLocator("auto") thins the major decade step (and
+    # drops minors along with it) once the visible range crosses a threshold
+    # decade count, which the xlim change above triggered silently.
+    ax_c.xaxis.set_major_locator(LogLocator(base=10.0, numticks=100))
+    ax_c.xaxis.set_major_formatter(LogFormatterMathtext())
+    ax_c.xaxis.set_minor_locator(LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=100))
+    ax_c.yaxis.set_major_locator(MultipleLocator(0.2))
+    ax_c.yaxis.set_minor_locator(MultipleLocator(0.05))
+    ax_c.legend(
+        handles=[
+            Line2D([0], [0], color="0.15", lw=1.8, ls="-", label="Escaped",
+                   path_effects=line_outline(1.8, extra=1.15)),
+            Line2D([0], [0], color="0.15", lw=1.6, ls="--", label="Intrinsic",
+                   path_effects=line_outline(1.6, extra=1.05)),
+        ],
+        loc="upper left", handlelength=1.9, borderpad=0.30, labelspacing=0.28,
+    )
+
+    sm = ScalarMappable(norm=norm, cmap=cmap)
+    cbar = fig.colorbar(sm, cax=cax, orientation="horizontal")
+    cbar.set_ticks(REDSHIFT_TICKS)
+    cbar.set_ticklabels(REDSHIFT_TICK_LABELS)
+    cbar.ax.xaxis.set_ticks_position("top")
+    cbar.ax.xaxis.set_label_position("top")
+    cbar.set_label("Redshift", labelpad=4, fontsize=13.35)
+    cbar.outline.set_edgecolor("black")
+    cbar.outline.set_linewidth(FRAME_LW)
+    cbar.ax.tick_params(which="major", direction="in", color="black", labelcolor="black", labelsize=11.99, length=5.0, width=1.05)
+
+    fig.subplots_adjust(left=0.175, right=0.975, bottom=0.135, top=0.905)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "fig19_budget_concentration.png"
+    fig.savefig(out, bbox_inches="tight", pad_inches=0.025, facecolor=fig.get_facecolor())
+    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight", pad_inches=0.025, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"[write] {out}", flush=True)
+
+    import shutil
+
+    text_fig = ROOT / "text" / "fig" / "fig19_budget_concentration.pdf"
+    shutil.copy2(out.with_suffix(".pdf"), text_fig)
+    print(f"[sync] {text_fig}", flush=True)
+
+    summary = OUT_DIR / "fig19_budget_concentration_summary.txt"
+    with open(summary, "w") as fh:
+        fh.write("snap z n_esc gini_esc gini_int top0.1%_esc top1%_esc top10%_esc\n")
+        for s in snaps:
+            t = payload[f"snap{s:03d}_esc_top_shares"]
+            fh.write(
+                f"{s:03d} {zs[s]:.4f} {int(payload[f'snap{s:03d}_esc_n'])} "
+                f"{float(payload[f'snap{s:03d}_esc_gini']):.4f} "
+                f"{float(payload[f'snap{s:03d}_int_gini']):.4f} "
+                f"{t[0]:.4f} {t[1]:.4f} {t[2]:.4f}\n"
+            )
+    print(f"[write] {summary}", flush=True)
+
+
+def main() -> None:
+    plot(build_cache(force=False))
+
+
+if __name__ == "__main__":
+    main()

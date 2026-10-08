@@ -1,0 +1,15 @@
+{
+  "checks": {
+    "shell": 239,
+    "python": 398,
+    "notebooks": 12,
+    "source_files": 717,
+    "exported_source_bytes": 6877571
+  },
+  "syntax_findings": [],
+  "credential_pattern_findings": [],
+  "all_manifest_checksums_match": true,
+  "all_files_below_100_MiB": true,
+  "scientific_calculations_rerun": false,
+  "original_source_modified": false
+}

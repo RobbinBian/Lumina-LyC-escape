@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""
+Yeh-style property grid plus escaped-photon sweep curves.
+
+Columns are halo mass, stellar mass, and SFR. Rows show median halo photon
+rates, halo escape fractions, and the cumulative escaped-photon share above a
+moving property threshold.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import h5py
+import hdf5plugin  # noqa: F401
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+from matplotlib.cm import ScalarMappable
+from matplotlib.lines import Line2D
+
+import smith_plot_style as smith
+
+from lyc_plot_style import REDSHIFT_TICKS, REDSHIFT_TICK_LABELS, redshift_cmap_norm
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG_DIR = Path("/home/yuanbian/orcd/pool/LyC/catalogs")
+OUT_DIR = ROOT / "figures" / "modern_astrophysics_series"
+CACHE_DIR = ROOT / "figures" / "_intermediate_cache" / "modern_astrophysics_series"
+CACHE = CACHE_DIR / "property_escape_sweep_grid_mstar_masked_no126_131_v1.npz"
+DUSTFREE_FESC_CACHE = CACHE_DIR / "property_escape_sweep_grid_dustfree_fesc_clean_mstar_no126_131_v1.npz"
+LEGACY_CACHE = CACHE_DIR / "property_escape_sweep_grid_no086_parttype4mstar_v1.npz"
+SUPPLEMENT_CACHE = CACHE_DIR / "property_escape_sweep_grid_clean_mstar_no126_131_v1.npz"
+
+# Stable merged catalogs.  snap074/102/106/111 are usable for Mhalo/SFR panels
+# but are excluded from the Mstar panel because many rows have M_stars = 0.
+SNAPS = (24, 36, 48, 57, 74, 80, 92, 97, 102, 106, 111, 116, 121)  # 126/131 excluded: catalogs incomplete, rerunning
+MSTAR_EXCLUDED_SNAPS = {74, 102, 106, 111}
+FIXED_REDSHIFT_ANCHORS = (
+    (121, "#111111"),
+    (97, "#c44c24"),
+    (92, "#cf4c2a"),
+    (80, "#d89c27"),
+    (74, "#84af25"),
+    (57, "#2f9e44"),
+    (48, "#00a1a7"),
+    (36, "#3182bd"),
+    (24, "#6a3d9a"),
+)
+COLORBAR_TICKS = np.asarray([5, 7, 9, 11, 13, 15], dtype=float)
+
+F_ESC_CLOUD = 0.18
+CHUNK_SIZE = 900_000
+MIN_COUNT = 50
+SHOW_DUSTFREE_FESC = False
+SHOW_DTM_MEAN_FESC = False
+# Reference epochs shown as discrete labelled curves (house style); the full
+# 13-snapshot cache is retained for other figures.
+PLOT_SNAPS = (36, 57, 80, 92, 121)
+PLOT_SNAP_COLORS = {36: "#9467bd", 57: "#4477aa", 80: "#2ca089", 92: "#ff7f0e", 121: "#d62728"}
+
+LOGN_EDGES = np.arange(42.0, 56.4, 0.08)
+LOGN_CENTERS = 0.5 * (LOGN_EDGES[:-1] + LOGN_EDGES[1:])
+FESC_EDGES = np.linspace(0.0, F_ESC_CLOUD, 181)
+FESC_CENTERS = 0.5 * (FESC_EDGES[:-1] + FESC_EDGES[1:])
+
+
+@dataclass(frozen=True)
+class PropertySpec:
+    key: str
+    dataset: str
+    kind: str
+    edges: np.ndarray
+    xlabel: str
+    sweep_label: str
+
+
+PROPERTIES = (
+    PropertySpec(
+        "mhalo",
+        "M_200",
+        "mass",
+        np.arange(8.0, 13.05, 0.18),
+        r"$M_{\rm halo}\ [{\rm M}_\odot]$",
+        r"$>M_{\rm halo}$",
+    ),
+    PropertySpec(
+        "mstar",
+        "M_stars",
+        "mass",
+        np.arange(5.5, 11.45, 0.18),
+        r"$M_{\star}\ [{\rm M}_\odot]$",
+        r"$>M_{\star}$",
+    ),
+    PropertySpec(
+        "sfr",
+        "SFR_200",
+        "linear_positive",
+        np.arange(-4.0, 2.25, 0.18),
+        r"${\rm SFR}\ [{\rm M}_\odot\,{\rm yr}^{-1}]$",
+        r"$>{\rm SFR}$",
+    ),
+)
+
+
+def setup_style() -> None:
+    plt.rcParams.update(
+        {
+            "font.family": "serif",
+            "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
+            "mathtext.fontset": "cm",
+            "font.size": 8.2,
+            "axes.labelsize": 8.7,
+            "xtick.labelsize": 7.4,
+            "ytick.labelsize": 7.4,
+            "xtick.minor.visible": True,
+            "ytick.minor.visible": True,
+            "xtick.minor.size": 2.2,
+            "ytick.minor.size": 2.2,
+            "xtick.minor.width": 0.55,
+            "ytick.minor.width": 0.55,
+            "legend.fontsize": 7.0,
+            "axes.linewidth": 0.78,
+            "xtick.direction": "in",
+            "ytick.direction": "in",
+            "xtick.top": True,
+            "ytick.right": True,
+            "legend.frameon": False,
+            "figure.dpi": 160,
+            "savefig.dpi": 360,
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+        }
+    )
+
+
+def catalog_path(snap: int, variant: str = "dtm") -> Path:
+    return CATALOG_DIR / f"ion_{snap:03d}_{variant}.hdf5"
+
+
+def build_star_minit_lookup(handle: h5py.File, snap: int) -> tuple[np.ndarray, np.ndarray] | None:
+    required = ("stars/gid", "stars/offset", "stars/m_init_star")
+    if not all(key in handle for key in required):
+        return None
+
+    print(f"[snap {snap:03d}] building stars/m_init fallback lookup", flush=True)
+    star_gid = np.asarray(handle["stars/gid"][:], dtype=np.int64)
+    offset = np.asarray(handle["stars/offset"][:], dtype=np.int64)
+    if star_gid.size == 0 or offset.size != star_gid.size + 1:
+        return None
+
+    m_init = np.asarray(handle["stars/m_init_star"][:], dtype=np.float64)
+    lengths = np.diff(offset)
+    mass = np.zeros(star_gid.size, dtype=np.float64)
+    nonempty = lengths > 0
+    if np.any(nonempty):
+        mass[nonempty] = np.add.reduceat(m_init, offset[:-1][nonempty])[: np.count_nonzero(nonempty)]
+
+    order = np.argsort(star_gid)
+    return star_gid[order], mass[order]
+
+
+def read_star_minit_msun(lookup: tuple[np.ndarray, np.ndarray] | None, gids: np.ndarray) -> np.ndarray:
+    gids = np.asarray(gids, dtype=np.int64)
+    out = np.zeros(gids.size, dtype=np.float64)
+    if lookup is None or gids.size == 0:
+        return out
+
+    star_gid, star_mass = lookup
+    pos = np.searchsorted(star_gid, gids)
+    in_range = pos < star_gid.size
+    found = np.zeros(gids.size, dtype=bool)
+    found[in_range] = star_gid[pos[in_range]] == gids[in_range]
+    if np.any(found):
+        out[found] = star_mass[pos[found]]
+    return out
+
+
+def property_values_msun_or_linear(
+    handle: h5py.File,
+    prop: PropertySpec,
+    snap: int,
+    start: int,
+    stop: int,
+    base: np.ndarray,
+    mass_unit: float,
+    star_minit_lookup: tuple[np.ndarray, np.ndarray] | None,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray] | None, int]:
+    raw = np.asarray(handle[prop.dataset][start:stop], dtype=np.float64)[base]
+    if prop.kind != "mass":
+        return raw, star_minit_lookup, 0
+
+    x = raw * mass_unit
+    return x, star_minit_lookup, 0
+
+
+def init_accumulators() -> dict[str, dict[str, np.ndarray]]:
+    acc: dict[str, dict[str, np.ndarray]] = {}
+    for prop in PROPERTIES:
+        n_x = len(prop.edges) - 1
+        acc[prop.key] = {
+            "hist_int": np.zeros((n_x, len(LOGN_CENTERS)), dtype=np.float64),
+            "hist_esc": np.zeros((n_x, len(LOGN_CENTERS)), dtype=np.float64),
+            "hist_fesc": np.zeros((n_x, len(FESC_CENTERS)), dtype=np.float64),
+            "sum_fesc": np.zeros(n_x, dtype=np.float64),
+            "sum_esc": np.zeros(n_x, dtype=np.float64),
+            "count": np.zeros(n_x, dtype=np.float64),
+        }
+    return acc
+
+
+def init_fesc_accumulators() -> dict[str, dict[str, np.ndarray]]:
+    acc: dict[str, dict[str, np.ndarray]] = {}
+    for prop in PROPERTIES:
+        n_x = len(prop.edges) - 1
+        acc[prop.key] = {
+            "hist_fesc": np.zeros((n_x, len(FESC_CENTERS)), dtype=np.float64),
+            "count": np.zeros(n_x, dtype=np.float64),
+        }
+    return acc
+
+
+def median_from_hist(centers: np.ndarray, hist: np.ndarray, min_count: int = MIN_COUNT) -> np.ndarray:
+    out = np.full(hist.shape[0], np.nan, dtype=float)
+    centers = np.asarray(centers, dtype=float)
+    for i, row in enumerate(np.asarray(hist, dtype=float)):
+        ok = np.isfinite(row) & (row > 0.0)
+        total = float(np.sum(row[ok]))
+        if total < min_count:
+            continue
+        x = centers[ok]
+        w = row[ok]
+        cdf = np.cumsum(w) / total
+        out[i] = np.interp(0.5, cdf, x)
+    return out
+
+
+def build_cache() -> dict[str, np.ndarray]:
+    payload: dict[str, np.ndarray] = {
+        "snaps": np.asarray(SNAPS, dtype=np.int32),
+        "logn_edges": LOGN_EDGES,
+        "fesc_edges": FESC_EDGES,
+    }
+    for prop in PROPERTIES:
+        payload[f"{prop.key}_edges"] = prop.edges
+        payload[f"{prop.key}_centers"] = 10.0 ** (0.5 * (prop.edges[:-1] + prop.edges[1:]))
+
+    copied_snaps: set[int] = set()
+    for cache_path in (LEGACY_CACHE, SUPPLEMENT_CACHE):
+        if not cache_path.exists():
+            continue
+        with np.load(cache_path, allow_pickle=False) as legacy:
+            legacy_snaps = {int(snap) for snap in np.asarray(legacy.get("snaps", []), dtype=int)}
+            for snap in SNAPS:
+                if snap in copied_snaps:
+                    continue
+                prefix = f"snap{snap:03d}"
+                required = [f"{prefix}_z", f"{prefix}_mstar_n_repaired_stars"]
+                for prop in PROPERTIES:
+                    for key in ("hist_int", "hist_esc", "hist_fesc", "sum_fesc", "sum_esc", "count"):
+                        required.append(f"{prefix}_{prop.key}_{key}")
+                if snap not in legacy_snaps or not all(key in legacy.files for key in required):
+                    continue
+                for key in required:
+                    payload[key] = legacy[key]
+                copied_snaps.add(snap)
+    if copied_snaps:
+        copied = " ".join(f"{snap:03d}" for snap in sorted(copied_snaps))
+        print(f"[cache] copied existing per-snapshot stats for {copied}", flush=True)
+
+    for snap in SNAPS:
+        if snap in copied_snaps:
+            continue
+        path = catalog_path(snap)
+        print(f"[read] snap{snap:03d}: {path}", flush=True)
+        acc = init_accumulators()
+        n_mstar_repaired_stars = 0
+        with h5py.File(path, "r", rdcc_nbytes=256 * 1024 * 1024) as handle:
+            z = float(handle.attrs["Redshift"])
+            h = float(handle.attrs["HubbleParam"])
+            mass_unit = 1.0e10 / h
+            n_total = int(handle["Ndot_int"].shape[0])
+            star_minit_lookup = None
+
+            for start in range(0, n_total, CHUNK_SIZE):
+                stop = min(start + CHUNK_SIZE, n_total)
+                if start and start % (CHUNK_SIZE * 8) == 0:
+                    print(f"  snap{snap:03d}: {start:,}/{n_total:,}", flush=True)
+
+                ndot = np.asarray(handle["Ndot_int"][start:stop], dtype=np.float64)
+                fesc = np.asarray(handle["f_esc"][start:stop], dtype=np.float64) * F_ESC_CLOUD
+                base = np.isfinite(ndot) & (ndot > 0.0) & np.isfinite(fesc) & (fesc >= 0.0)
+                if not np.any(base):
+                    continue
+                ndot = ndot[base]
+                fesc = np.clip(fesc[base], 0.0, F_ESC_CLOUD)
+                nesc = ndot * fesc
+                log_int = np.log10(ndot)
+                pos_esc = nesc > 0.0
+
+                for prop in PROPERTIES:
+                    x, star_minit_lookup, n_repaired = property_values_msun_or_linear(
+                        handle, prop, snap, start, stop, base, mass_unit, star_minit_lookup
+                    )
+                    n_mstar_repaired_stars += n_repaired
+                    ok_x = np.isfinite(x) & (x > 0.0)
+                    if not np.any(ok_x):
+                        continue
+
+                    xlog = np.log10(x[ok_x])
+                    in_range = (xlog >= prop.edges[0]) & (xlog < prop.edges[-1])
+                    if not np.any(in_range):
+                        continue
+                    xlog = xlog[in_range]
+                    ndot_i = ndot[ok_x][in_range]
+                    fesc_i = fesc[ok_x][in_range]
+                    nesc_i = nesc[ok_x][in_range]
+                    log_int_i = log_int[ok_x][in_range]
+
+                    a = acc[prop.key]
+                    a["hist_int"] += np.histogram2d(xlog, log_int_i, bins=[prop.edges, LOGN_EDGES])[0]
+                    positive = nesc_i > 0.0
+                    if np.any(positive):
+                        a["hist_esc"] += np.histogram2d(
+                            xlog[positive], np.log10(nesc_i[positive]), bins=[prop.edges, LOGN_EDGES]
+                        )[0]
+                    a["hist_fesc"] += np.histogram2d(xlog, fesc_i, bins=[prop.edges, FESC_EDGES])[0]
+                    a["sum_fesc"] += np.histogram(xlog, bins=prop.edges, weights=fesc_i)[0]
+                    a["sum_esc"] += np.histogram(xlog, bins=prop.edges, weights=nesc_i)[0]
+                    a["count"] += np.histogram(xlog, bins=prop.edges)[0]
+
+        prefix = f"snap{snap:03d}"
+        payload[f"{prefix}_z"] = np.asarray(z, dtype=np.float64)
+        payload[f"{prefix}_mstar_n_repaired_stars"] = np.asarray(n_mstar_repaired_stars, dtype=np.int64)
+        for prop in PROPERTIES:
+            for key, value in acc[prop.key].items():
+                payload[f"{prefix}_{prop.key}_{key}"] = value
+        if n_mstar_repaired_stars:
+            print(f"[snap {snap:03d}] repaired M_stars from stars/m_init_star: {n_mstar_repaired_stars:,}", flush=True)
+
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(CACHE, **payload)
+    print(f"[write] {CACHE}", flush=True)
+    return payload
+
+
+def build_dustfree_fesc_cache() -> dict[str, np.ndarray]:
+    payload: dict[str, np.ndarray] = {
+        "snaps": np.asarray(SNAPS, dtype=np.int32),
+        "fesc_edges": FESC_EDGES,
+    }
+    for prop in PROPERTIES:
+        payload[f"{prop.key}_edges"] = prop.edges
+
+    for snap in SNAPS:
+        path = catalog_path(snap, "dustfree")
+        if not path.exists():
+            print(f"[skip] snap{snap:03d}: missing {path}", flush=True)
+            continue
+        print(f"[read] snap{snap:03d} dustfree fesc: {path}", flush=True)
+        acc = init_fesc_accumulators()
+        with h5py.File(path, "r", rdcc_nbytes=256 * 1024 * 1024) as handle:
+            h = float(handle.attrs["HubbleParam"])
+            mass_unit = 1.0e10 / h
+            n_total = int(handle["f_esc"].shape[0])
+            star_minit_lookup = None
+
+            for start in range(0, n_total, CHUNK_SIZE):
+                stop = min(start + CHUNK_SIZE, n_total)
+                fesc = np.asarray(handle["f_esc"][start:stop], dtype=np.float64) * F_ESC_CLOUD
+                base = np.isfinite(fesc) & (fesc >= 0.0)
+                if not np.any(base):
+                    continue
+                fesc = np.clip(fesc[base], 0.0, F_ESC_CLOUD)
+
+                for prop in PROPERTIES:
+                    x, star_minit_lookup, _n_repaired = property_values_msun_or_linear(
+                        handle, prop, snap, start, stop, base, mass_unit, star_minit_lookup
+                    )
+                    ok_x = np.isfinite(x) & (x > 0.0)
+                    if not np.any(ok_x):
+                        continue
+
+                    xlog = np.log10(x[ok_x])
+                    in_range = (xlog >= prop.edges[0]) & (xlog < prop.edges[-1])
+                    if not np.any(in_range):
+                        continue
+                    xlog = xlog[in_range]
+                    fesc_i = fesc[ok_x][in_range]
+
+                    a = acc[prop.key]
+                    a["hist_fesc"] += np.histogram2d(xlog, fesc_i, bins=[prop.edges, FESC_EDGES])[0]
+                    a["count"] += np.histogram(xlog, bins=prop.edges)[0]
+
+        prefix = f"snap{snap:03d}_dustfree"
+        for prop in PROPERTIES:
+            for key, value in acc[prop.key].items():
+                payload[f"{prefix}_{prop.key}_{key}"] = value
+
+    DUSTFREE_FESC_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(DUSTFREE_FESC_CACHE, **payload)
+    print(f"[write] {DUSTFREE_FESC_CACHE}", flush=True)
+    return payload
+
+
+def load_stats(force: bool = False) -> dict[str, np.ndarray]:
+    if force or not CACHE.exists():
+        return build_cache()
+    with np.load(CACHE, allow_pickle=False) as data:
+        payload = {key: data[key] for key in data.files}
+    if tuple(np.asarray(payload.get("snaps", []), dtype=int)) != tuple(SNAPS):
+        return build_cache()
+    return payload
+
+
+def load_dustfree_fesc_stats(force: bool = False) -> dict[str, np.ndarray]:
+    if force or not DUSTFREE_FESC_CACHE.exists():
+        return build_dustfree_fesc_cache()
+    with np.load(DUSTFREE_FESC_CACHE, allow_pickle=False) as data:
+        payload = {key: data[key] for key in data.files}
+    if tuple(np.asarray(payload.get("snaps", []), dtype=int)) != tuple(SNAPS):
+        return build_dustfree_fesc_cache()
+    return payload
+
+
+def redshift_colormap(stats: dict[str, np.ndarray]) -> tuple[mcolors.Colormap, mcolors.Normalize, dict[int, float]]:
+    z_by_snap = {
+        int(snap): float(stats[f"snap{int(snap):03d}_z"])
+        for snap in np.asarray(stats["snaps"], dtype=int)
+        if int(snap) in SNAPS and f"snap{int(snap):03d}_z" in stats
+    }
+    if not z_by_snap:
+        raise ValueError("No redshift values available for the selected snapshots")
+    cmap, norm = redshift_cmap_norm()
+    return cmap, norm, z_by_snap
+
+
+def panel_label(ax: plt.Axes, label: str) -> None:
+    ax.text(0.045, 0.92, label, transform=ax.transAxes, ha="left", va="top", fontsize=8.0, fontweight="bold")
+
+
+def log_limits(arrays: list[np.ndarray], pad_dex: float = 0.12) -> tuple[float, float]:
+    values = np.concatenate([np.ravel(a) for a in arrays])
+    values = values[np.isfinite(values) & (values > 0.0)]
+    if values.size == 0:
+        return 1.0, 10.0
+    lo = 10.0 ** (np.floor(np.log10(np.nanmin(values)) - pad_dex))
+    hi = 10.0 ** (np.ceil(np.log10(np.nanmax(values)) + pad_dex))
+    return lo, hi
+
+
+def plot(force: bool = False) -> None:
+    smith.setup_style()
+    stats = load_stats(force=force)
+    dustfree_stats = load_dustfree_fesc_stats(force=force) if SHOW_DUSTFREE_FESC else {}
+    _, _, z_by_snap = redshift_colormap(stats)
+
+    fig = plt.figure(figsize=(11.0, 9.4))
+    grid = fig.add_gridspec(
+        3,
+        3,
+        height_ratios=(1.05, 0.95, 0.95),
+        left=0.075,
+        right=0.985,
+        bottom=0.07,
+        top=0.985,
+        wspace=0.0,
+        hspace=0.0,
+    )
+    axes = np.array([[fig.add_subplot(grid[i, j]) for j in range(3)] for i in range(3)])
+
+    top_values: list[np.ndarray] = []
+    for snap in PLOT_SNAPS:
+        for prop in PROPERTIES:
+            if prop.key == "mstar" and snap in MSTAR_EXCLUDED_SNAPS:
+                continue
+            prefix = f"snap{snap:03d}_{prop.key}"
+            top_values.append(10.0 ** median_from_hist(LOGN_CENTERS, stats[f"{prefix}_hist_int"]))
+            top_values.append(10.0 ** median_from_hist(LOGN_CENTERS, stats[f"{prefix}_hist_esc"]))
+    ydot_lim = log_limits(top_values, pad_dex=0.10)
+
+    for j, prop in enumerate(PROPERTIES):
+        x = np.asarray(stats[f"{prop.key}_centers"], dtype=float)
+        for snap in PLOT_SNAPS:
+            if prop.key == "mstar" and snap in MSTAR_EXCLUDED_SNAPS:
+                continue
+            color = PLOT_SNAP_COLORS[snap]
+            prefix = f"snap{snap:03d}_{prop.key}"
+            count = np.asarray(stats[f"{prefix}_count"], dtype=float)
+            ok = count >= MIN_COUNT
+            if np.count_nonzero(ok) < 2:
+                continue
+
+            med_int = 10.0 ** median_from_hist(LOGN_CENTERS, stats[f"{prefix}_hist_int"])
+            med_esc = 10.0 ** median_from_hist(LOGN_CENTERS, stats[f"{prefix}_hist_esc"])
+            med_fesc = median_from_hist(FESC_CENTERS, stats[f"{prefix}_hist_fesc"])
+            mean_fesc = np.divide(
+                stats[f"{prefix}_sum_fesc"],
+                count,
+                out=np.full_like(count, np.nan, dtype=float),
+                where=count > 0.0,
+            )
+            esc = np.asarray(stats[f"{prefix}_sum_esc"], dtype=float)
+            total_esc = float(np.nansum(esc))
+            cum_share = np.cumsum(esc[::-1])[::-1] / total_esc if total_esc > 0.0 else np.full_like(esc, np.nan)
+
+            axes[0, j].plot(x[ok], med_esc[ok], color=color, lw=2.2)
+            axes[0, j].plot(x[ok], med_int[ok], color=color, lw=1.7, ls="--", alpha=0.8)
+            axes[1, j].plot(x[ok], med_fesc[ok], color=color, lw=2.2,
+                            label=rf"$z={z_by_snap[snap]:.1f}$" if j == 0 else None)
+            if SHOW_DTM_MEAN_FESC:
+                axes[1, j].plot(x[ok], mean_fesc[ok], color=color, lw=1.00, ls=":", alpha=0.92)
+            df_prefix = f"snap{snap:03d}_dustfree_{prop.key}"
+            if SHOW_DUSTFREE_FESC and f"{df_prefix}_hist_fesc" in dustfree_stats:
+                count_df = np.asarray(dustfree_stats[f"{df_prefix}_count"], dtype=float)
+                ok_df = count_df >= MIN_COUNT
+                med_fesc_df = median_from_hist(FESC_CENTERS, dustfree_stats[f"{df_prefix}_hist_fesc"])
+                if np.count_nonzero(ok_df & np.isfinite(med_fesc_df)) >= 2:
+                    axes[1, j].plot(x[ok_df], med_fesc_df[ok_df], color=color, lw=0.78, ls="--", alpha=0.58)
+            axes[2, j].plot(x[ok], cum_share[ok], color=color, lw=2.2)
+
+        for i in range(3):
+            axes[i, j].set_xscale("log")
+            axes[i, j].xaxis.set_major_locator(mticker.LogLocator(base=10.0, numticks=6))
+            axes[i, j].xaxis.set_minor_locator(
+                mticker.LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=40)
+            )
+            axes[i, j].tick_params(
+                direction="in",
+                which="both",
+                top=True,
+                right=True,
+                bottom=True,
+                left=True,
+            )
+            axes[i, j].tick_params(which="major", length=4.2, width=0.78)
+            axes[i, j].tick_params(which="minor", length=2.2, width=0.55)
+            axes[i, j].xaxis.set_minor_formatter(mticker.NullFormatter())
+        axes[0, j].set_yscale("log")
+        axes[0, j].yaxis.set_major_locator(mticker.LogLocator(base=10.0, numticks=8))
+        axes[0, j].yaxis.set_minor_locator(
+            mticker.LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=80)
+        )
+        axes[0, j].set_ylim(*ydot_lim)
+        axes[1, j].set_ylim(0.0, F_ESC_CLOUD * 1.05)
+        axes[1, j].yaxis.set_major_locator(mticker.FixedLocator([0.05, 0.10, 0.15]))
+        axes[1, j].yaxis.set_minor_locator(mticker.MultipleLocator(0.025))
+        axes[2, j].set_ylim(0.0, 1.02)
+        axes[2, j].yaxis.set_major_locator(mticker.FixedLocator([0.0, 0.25, 0.50, 0.75, 1.00]))
+        axes[2, j].yaxis.set_minor_locator(mticker.MultipleLocator(0.125))
+        axes[2, j].grid(axis="y", which="major", color="0.84", lw=0.48, ls=":")
+        axes[2, j].set_xlabel(prop.xlabel)
+
+    for ax in axes[0, :]:
+        ax.tick_params(labelbottom=False)
+    for ax in axes[1, :]:
+        ax.tick_params(labelbottom=False)
+
+    for row in range(3):
+        for ax in axes[row, 1:]:
+            plt.setp(ax.get_yticklabels(), visible=False)
+
+    axes[0, 0].set_ylabel(r"Halo $\dot N$ [photons s$^{-1}$]")
+    axes[1, 0].set_ylabel(r"Halo $f_{\rm esc}^{\rm cloud} f_{\rm esc}$")
+    axes[2, 0].set_ylabel(r"$F_{\rm esc}(>x)$")
+
+    axes[0, 1].legend(
+        handles=[
+            Line2D([], [], color="0.25", lw=2.2, ls="-", label="escaped"),
+            Line2D([], [], color="0.25", lw=1.7, ls="--", label="intrinsic"),
+        ],
+        loc="lower right",
+    )
+    axes[1, 0].legend(loc="lower left", ncol=2)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    for ext in ("pdf", "png"):
+        out = OUT_DIR / f"fig06c_property_escape_sweep_grid.{ext}"
+        fig.savefig(out, bbox_inches="tight")
+        print(f"[write] {out}", flush=True)
+    plt.close(fig)
+
+
+def main() -> None:
+    plot(force=False)
+
+
+if __name__ == "__main__":
+    main()

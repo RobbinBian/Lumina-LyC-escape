@@ -1,0 +1,25 @@
+--- !projections              # Ray-based projections module
+
+# fig00b showcase halo 66258.  Written by make_fig00b_projections.py; edit that
+# script rather than this file, it is regenerated.
+
+init_file: /home/yuanbian/orcd/pool/LyC/fig00b_proj/ics/snap111/colt_111_g66258.hdf5
+
+output_dir: /home/yuanbian/orcd/pool/LyC/fig00b_proj/output
+output_base: fig00b_proj_s111_g66258_quad
+
+cosmological: true            # Indicates whether the simulation is cosmological
+use_internal_energy: true     # Derive T from e_int for the temperature quadrant
+
+# One pair per quadrant of the zoom panels.  COLT also writes the weight sums,
+# so [x_HI, n_H] yields both the neutral fraction and the hydrogen column, and
+# tau_LyC = sigma_HI * x_HI * N_H follows from the two.
+field_weight_pairs:
+  - [x_HI, n_H]               # -> proj_xHI_nH, proj_nH_sum : tau_LyC
+  - [T, mass]                 # -> photoionization heating, the ionized bubble
+  - [Z, mass]                 # -> metals, tracing outflows
+  - [x_HeII, n_He]            # -> helium ionization, hardness of the field
+
+poly_cameras: eight           # Eight optimally distributed viewing directions
+image_width_cMpc: 0.2      # Matches the 150 ckpc SPH panels
+n_pixels: 512                 # Number of image pixels

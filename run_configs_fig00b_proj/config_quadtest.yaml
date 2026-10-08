@@ -1,0 +1,18 @@
+--- !projections
+
+init_file: /home/yuanbian/orcd/pool/LyC/fig00b_proj/ics/snap111/colt_111_g66258.hdf5
+output_dir: /home/yuanbian/orcd/pool/LyC/fig00b_proj/output
+output_base: quadtest_s111_g66258
+
+cosmological: true
+use_internal_energy: true
+
+field_weight_pairs:
+  - [x_HI, n_H]
+  - [T, mass]
+  - [Z, mass]
+  - [x_HeII, n_He]
+
+poly_cameras: eight
+image_width_cMpc: 0.200
+n_pixels: 512

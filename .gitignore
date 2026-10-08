@@ -1,0 +1,54 @@
+# Python, notebooks, editors
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+.vscode/
+# Credentials and agent state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.git-credentials
+.ssh/
+.codex*/
+.claude*/
+.agents/
+# Large simulation inputs and generated products
+/ics/
+/output/
+/catalogs/
+/colt_tables/
+/simtree/
+/tables/
+/tables_*/
+/run_configs/
+/logs/
+**/logs/
+*.hdf5
+*.h5
+*.npz
+*.npy
+*.fits
+*.fit
+*.log
+*.out
+*.err
+*.pid
+*.tar
+*.tar.gz
+*.zip
+/figures/_intermediate_cache/
+# Plot outputs; plotting sources and small reference tables are retained
+*.png
+*.pdf
+*.jpg
+*.jpeg
+*.gif
+*.mp4
+# Local credentials/configuration must not be committed
+/config.local.*

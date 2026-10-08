@@ -1,0 +1,1253 @@
+#!/usr/bin/env python3
+"""Does AGN activity track LyC escape at fixed halo mass?
+
+For halos in the AGN-relevant mass range, split each halo-mass bin by the
+central black-hole accretion rate (GroupBHMdot quartiles) and compare the
+resolved f_esc distributions. A direct test of the interpretation that the
+f_esc upturn near M_200 ~ 1e11 Msun is associated with AGN feedback.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import h5py
+import hdf5plugin  # noqa: F401
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.patheffects as pe
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+from matplotlib.cm import ScalarMappable
+
+from lyc_plot_style import REDSHIFT_TICKS, REDSHIFT_TICK_LABELS, redshift_cmap_norm
+from scipy.stats import ks_2samp
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline"))
+from config import get_simpath  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG_DIR = Path("/home/yuanbian/orcd/pool/LyC/catalogs")
+OUT_DIR = ROOT / "figures" / "modern_astrophysics_series"
+CACHE_DIR = ROOT / "figures" / "_intermediate_cache" / "modern_astrophysics_series"
+CACHE = CACHE_DIR / "bh_activity_fesc_split_v10_lowmass_dustfree.npz"
+# --compare: the same measurement on gid-matched halos of both radiative
+# transfer configurations, so the accretion-state signal can be read with and
+# without dust.  Kept in its own cache because it carries two f_esc columns.
+COMPARE_CACHE = CACHE_DIR / "bh_activity_fesc_dustcompare_v1.npz"
+
+# 2026-07-27: every snapshot that can support this measurement. It needs
+# GroupBHMdot from the simulation group catalog (so 48/74/80 are out: their
+# subfind tree is gone) and enough halos above 10^10.5 to fill quartiles (so
+# z>7 is out). Low-mass incompleteness of the z<4.75 backfill does not matter
+# here -- only M200 > 10^10.5 is used.
+# 2026-08-09: 126/136 dropped. They sit past the z=4.75 transition to an
+# imposed uniform UV background, where the f_esc-M200 relation itself
+# inverts, so plotting them on the same redshift continuum contradicts the
+# paper's own policy (Section 2) of restricting continuous-trend statements
+# to z >= 4.75. Their Delta f_esc ~ 0 was carrying the "switches off by z=4"
+# claim on its own, while z=4.75 still shows +0.096 at logM = 11.38.
+SNAPS = (57, 74, 92, 97, 111, 116, 121)
+# Verified rather than assumed: snap057 (z=8.9) and snap074 (z=7.5) have
+# 28,699 and 144,909 halos above 10^10.5 Msun and readable group tables,
+# so they do populate the bins. Still unusable: 080 and 048 (subfind tree
+# gone), 066 (never computed), 086 (excluded paper-wide), 024/036 (too few
+# massive halos at z >= 11.9).
+REF_SNAP = 92  # epoch shown in the left panel
+# 2026-07-25: paper default switched to the dust-free variant (user
+# decision). fig01c (absorption channels) and fig14 (dust comparison)
+# deliberately stay on dtm -- dust is their subject.
+VARIANT = "dustfree"
+# 2026-08-09: the old window was a bare np.arange(10.5, 12.55, 0.25) with no
+# stated reason. It is now a lower cut only. LOGM_MIN = 9.5 reaches well below
+# the mass where IllustrisTNG seeds black holes (~10^10.87, where the
+# occupation fraction runs 1.1% at 10^10.25-10^10.5, 11.6% at 10^10.5-10^10.75
+# and 78% at 10^10.75-10^11), so the onset is measured rather than assumed,
+# and the top edge sits above the most massive halo in the box (10^13.2 at
+# z = 4.75) so nothing is discarded.
+LOGM_MIN = 9.5
+LOGM_EDGES = np.arange(LOGM_MIN, 13.75, 0.25)
+# Arepo/TNG code units: GroupBHMdot is in 1e10 Msun / (0.978 Gyr / h).
+MDOT_UNIT_MSUN_PER_YR = 1.0e10 / (0.978e9)
+# Eddington rate for radiative efficiency 0.1: Mdot_Edd = L_Edd / (eps c^2).
+EDD_COEFF_MSUN_PER_YR = 2.2e-8  # per Msun of BH, eps = 0.1
+# TNG switches from thermal (quasar) to kinetic feedback below this ratio.
+TNG_MODE_LAMBDA = 0.01
+# Total escape fraction = f_esc^ISM * resolved f_esc (paper notation).
+F_ESC_ISM = 0.18
+MIN_PER_QUARTILE = 25
+# Reference halo-mass band and Eddington-ratio binning of the left panel.
+REF_MASS = (10.75, 11.25)
+LAMBDA_EDGES = np.logspace(-3.2, -0.4, 11)
+
+
+FRAME_LW = 1.45
+# fig06c line treatment: thick colour lines on a white outline, no
+# markers, over a faint horizontal grid.
+LINE_EDGE = "white"
+PANEL_GRID = "#e3e7ee"
+MASS_GRID_LW = 2.65
+MASS_GRID_COUNT_LW = 2.0
+
+
+def line_outline(lw: float, extra: float = 1.35) -> list[pe.AbstractPathEffect]:
+    return [pe.Stroke(linewidth=float(lw) + float(extra), foreground=LINE_EDGE),
+            pe.Normal()]
+
+
+def setup_style() -> None:
+    # House style, shared with fig5/fig6 and the restyled fig09c/fig19/fig20.
+    plt.rcParams.update(
+        {
+            "font.family": "STIXGeneral",
+            "mathtext.fontset": "stix",
+            "font.size": 10.0,
+            "axes.labelsize": 10.7,
+            "xtick.labelsize": 9.2,
+            "ytick.labelsize": 9.2,
+            "legend.fontsize": 8.6,
+            "axes.linewidth": FRAME_LW,
+            "xtick.direction": "in",
+            "ytick.direction": "in",
+            "xtick.top": False,
+            "ytick.right": False,
+            "legend.frameon": False,
+            "lines.solid_capstyle": "round",
+            "lines.dash_capstyle": "round",
+            "savefig.dpi": 360,
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+        }
+    )
+
+
+def group_table_path(snap: int) -> Path:
+    return Path(get_simpath(snap)) / f"fof_subhalo_tab_{snap:03d}.hdf5"
+
+
+def read_catalog(snap: int, variant: str):
+    """gid, M_200 [Msun] and resolved f_esc over the AGN-relevant mass range."""
+    with h5py.File(CATALOG_DIR / f"ion_{snap:03d}_{variant}.hdf5", "r") as f:
+        z = float(f.attrs["Redshift"])
+        mass_unit = 1.0e10 / float(f.attrs["HubbleParam"])
+        gid = np.asarray(f["gid"][:], dtype=np.int64)
+        m200 = np.asarray(f["M_200"][:], dtype=np.float64) * mass_unit
+        fesc = np.clip(np.asarray(f["f_esc"][:], dtype=np.float64), 0.0, 1.0)
+    sel = m200 >= 10.0 ** LOGM_MIN  # lower cut only, nothing trimmed at the top
+    return gid[sel], m200[sel], fesc[sel], z, mass_unit
+
+
+def read_bh(snap: int, gid: np.ndarray, mass_unit: float):
+    with h5py.File(group_table_path(snap), "r") as g:
+        # Massive FoF groups sit at low gid; one contiguous read suffices.
+        bh_mdot = np.asarray(g["Group/GroupBHMdot"][: int(gid.max()) + 1], dtype=np.float64)
+        bh_mass = np.asarray(g["Group/GroupBHMass"][: int(gid.max()) + 1], dtype=np.float64)
+    return bh_mdot[gid], bh_mass[gid] * mass_unit
+
+
+def build_cache(force: bool = False) -> dict[str, np.ndarray]:
+    if CACHE.exists() and not force:
+        with np.load(CACHE) as data:
+            return dict(data)
+    payload: dict[str, np.ndarray] = {"logm_edges": LOGM_EDGES}
+    for snap in SNAPS:
+        cat = CATALOG_DIR / f"ion_{snap:03d}_{VARIANT}.hdf5"
+        with h5py.File(cat, "r") as f:
+            z = float(f.attrs["Redshift"])
+            h = float(f.attrs["HubbleParam"])
+            mass_unit = 1.0e10 / h
+            gid = np.asarray(f["gid"][:], dtype=np.int64)
+            m200 = np.asarray(f["M_200"][:], dtype=np.float64) * mass_unit
+            fesc = np.clip(np.asarray(f["f_esc"][:], dtype=np.float64), 0.0, 1.0)
+        sel = m200 >= 10.0 ** LOGM_MIN  # lower cut only, nothing trimmed at the top
+        gid, m200, fesc = gid[sel], m200[sel], fesc[sel]
+        print(f"[snap{snap:03d}] z={z:.3f}: {gid.size} halos in mass range, max gid {gid.max()}", flush=True)
+
+        # DTM (dust) f_esc for the same gids, gid-matched so the mass-grid
+        # dashed line is directly comparable to the dust-free solid line.
+        with h5py.File(CATALOG_DIR / f"ion_{snap:03d}_dtm.hdf5", "r") as f:
+            gid_dt = np.asarray(f["gid"][:], dtype=np.int64)
+            fesc_dt_all = np.clip(np.asarray(f["f_esc"][:], dtype=np.float64), 0.0, 1.0)
+        common, i_df, i_dt = np.intersect1d(gid, gid_dt, return_indices=True)
+        fesc_dtm = np.full(gid.size, np.nan, dtype=np.float64)
+        fesc_dtm[i_df] = fesc_dt_all[i_dt]
+
+        with h5py.File(group_table_path(snap), "r") as g:
+            # Massive FoF groups sit at low gid; one contiguous read suffices.
+            bh_mdot = np.asarray(g["Group/GroupBHMdot"][: int(gid.max()) + 1], dtype=np.float64)
+            bh_mass = np.asarray(g["Group/GroupBHMass"][: int(gid.max()) + 1], dtype=np.float64)
+        mdot = bh_mdot[gid]
+        mbh = bh_mass[gid] * mass_unit
+
+        # float32: the window now reaches 10^9.5, so float64 would make the
+        # payload several GB. Medians and ratios do not need the precision.
+        payload[f"snap{snap:03d}_z"] = np.asarray(z)
+        payload[f"snap{snap:03d}_logm"] = np.log10(m200).astype(np.float32)
+        payload[f"snap{snap:03d}_fesc"] = fesc.astype(np.float32)
+        payload[f"snap{snap:03d}_fesc_dtm"] = fesc_dtm.astype(np.float32)
+        payload[f"snap{snap:03d}_mdot"] = mdot.astype(np.float32)
+        payload[f"snap{snap:03d}_mbh"] = mbh.astype(np.float32)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE.with_name(f"{CACHE.stem}.tmp{CACHE.suffix}")
+    np.savez_compressed(tmp, **payload)
+    tmp.replace(CACHE)
+    print(f"[write] {CACHE}", flush=True)
+    return payload
+
+
+def build_compare_cache(force: bool = False) -> dict[str, np.ndarray]:
+    """Dust-free and dust f_esc for the same halos, plus their accretion state.
+
+    Both configurations run the same halo list, so the gid intersection is a
+    formality at these masses; it is done anyway so that a partially rebuilt
+    catalog cannot silently pair two different halo sets.
+    """
+    if COMPARE_CACHE.exists() and not force:
+        with np.load(COMPARE_CACHE) as data:
+            return dict(data)
+    payload: dict[str, np.ndarray] = {"logm_edges": LOGM_EDGES}
+    for snap in SNAPS:
+        gid_df, m200_df, fesc_df, z, mass_unit = read_catalog(snap, "dustfree")
+        gid_dt, _, fesc_dt, _, _ = read_catalog(snap, "dtm")
+        common, i_df, i_dt = np.intersect1d(gid_df, gid_dt, return_indices=True)
+        print(
+            f"[snap{snap:03d}] z={z:.3f}: matched {common.size} halos "
+            f"(dustfree {gid_df.size} / dtm {gid_dt.size})",
+            flush=True,
+        )
+        mdot, mbh = read_bh(snap, common, mass_unit)
+        payload[f"snap{snap:03d}_z"] = np.asarray(z)
+        payload[f"snap{snap:03d}_logm"] = np.log10(m200_df[i_df])
+        payload[f"snap{snap:03d}_fesc_dustfree"] = fesc_df[i_df]
+        payload[f"snap{snap:03d}_fesc_dtm"] = fesc_dt[i_dt]
+        payload[f"snap{snap:03d}_mdot"] = mdot
+        payload[f"snap{snap:03d}_mbh"] = mbh
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = COMPARE_CACHE.with_name(f"{COMPARE_CACHE.stem}.tmp{COMPARE_CACHE.suffix}")
+    np.savez_compressed(tmp, **payload)
+    tmp.replace(COMPARE_CACHE)
+    print(f"[write] {COMPARE_CACHE}", flush=True)
+    return payload
+
+
+def quartile_split_medians(logm: np.ndarray, fesc: np.ndarray, mdot: np.ndarray):
+    centers = 0.5 * (LOGM_EDGES[:-1] + LOGM_EDGES[1:])
+    out = {k: np.full((len(centers), 3), np.nan) for k in ("hi", "lo")}
+    ks_p = np.full(len(centers), np.nan)
+    for i, (lo_e, hi_e) in enumerate(zip(LOGM_EDGES[:-1], LOGM_EDGES[1:])):
+        in_bin = (logm >= lo_e) & (logm < hi_e)
+        if np.count_nonzero(in_bin) < 4 * MIN_PER_QUARTILE:
+            continue
+        md, fe = mdot[in_bin], fesc[in_bin]
+        q25, q75 = np.percentile(md, [25.0, 75.0])
+        lo_sel, hi_sel = md <= q25, md >= q75
+        if np.count_nonzero(lo_sel) < MIN_PER_QUARTILE or np.count_nonzero(hi_sel) < MIN_PER_QUARTILE:
+            continue
+        out["lo"][i] = np.percentile(fe[lo_sel], [16.0, 50.0, 84.0])
+        out["hi"][i] = np.percentile(fe[hi_sel], [16.0, 50.0, 84.0])
+        ks_p[i] = ks_2samp(fe[lo_sel], fe[hi_sel]).pvalue
+    return centers, out, ks_p
+
+
+def plot(payload: dict[str, np.ndarray]) -> None:
+    """Left: the quartile split at the reference epoch. Right: the split
+    itself, for every usable snapshot.
+
+    An earlier version put one panel per redshift, which forced a choice of
+    two to four epochs and still could not show when the high-mass ordering
+    reverses. Plotting the median difference (weak minus rapid accretors)
+    against mass puts every snapshot in one panel, and the sign change is
+    then read directly off the zero line.
+    """
+    setup_style()
+    cmap, norm = redshift_cmap_norm()
+    fig, (ax_a, ax_d) = plt.subplots(1, 2, figsize=(7.05, 2.95),
+                                     gridspec_kw={"wspace": 0.24})
+
+    # Left: every redshift, one mass band. Colour encodes redshift in BOTH
+    # panels so they share the colorbar; an earlier version coloured the left
+    # panel by mass instead, which forced it down to a single epoch and made
+    # the two halves of the figure speak different languages. The mass
+    # dependence is the right panel's job.
+    lam_edges = LAMBDA_EDGES
+    lam_c = np.sqrt(lam_edges[1:] * lam_edges[:-1])
+    # Halos with no black hole have no Eddington ratio, so their median
+    # is parked on the left spine rather than at an invented x value.
+    x_dorm = lam_edges[0] / 3.0
+    for snap in SNAPS:
+        z = float(payload[f"snap{snap:03d}_z"])
+        lm_s = payload[f"snap{snap:03d}_logm"]
+        fe_s = payload[f"snap{snap:03d}_fesc"]
+        md_s = payload[f"snap{snap:03d}_mdot"] * MDOT_UNIT_MSUN_PER_YR
+        mb_s = payload[f"snap{snap:03d}_mbh"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam_s = md_s / (EDD_COEFF_MSUN_PER_YR * mb_s)
+        live_s = np.isfinite(lam_s) & (lam_s > 0)
+        base = (lm_s >= REF_MASS[0]) & (lm_s < REF_MASS[1])
+        if np.count_nonzero(base) < 400:
+            continue
+        color = cmap(norm(z))
+        med = np.array([
+            np.median(fe_s[base & live_s & (lam_s >= a_) & (lam_s < b_)])
+            if np.count_nonzero(base & live_s & (lam_s >= a_) & (lam_s < b_)) >= MIN_PER_QUARTILE
+            else np.nan
+            for a_, b_ in zip(lam_edges[:-1], lam_edges[1:])])
+        # Marker area tracks the number of halos in each lambda bin, because
+        # the kinetic side is sparse (only ~5% of this mass band sits below the
+        # threshold at z=6.3): without it the reader cannot tell which parts of
+        # the curve rest on 1e5 halos and which on a few hundred.
+        cnt = np.array([
+            np.count_nonzero(base & live_s & (lam_s >= a_) & (lam_s < b_))
+            for a_, b_ in zip(lam_edges[:-1], lam_edges[1:])], dtype=float)
+        ok = np.isfinite(med)
+        ax_a.plot(lam_c[ok], med[ok], "-", lw=1.4, color=color)
+        ax_a.scatter(lam_c[ok], med[ok], s=np.clip(2.5 * np.sqrt(cnt[ok]), 4.0, 42.0),
+                     color=color, lw=0, zorder=3)
+        nobh = base & (mb_s <= 0)
+        if np.count_nonzero(nobh) >= MIN_PER_QUARTILE:
+            ax_a.plot([x_dorm], [np.median(fe_s[nobh])], marker="s", ms=4.0,
+                      color=color, lw=0, clip_on=False, zorder=4)
+    ax_a.axvline(TNG_MODE_LAMBDA, color="0.45", lw=0.8, ls="--")
+    ax_a.text(TNG_MODE_LAMBDA * 1.25, 0.06, "kinetic $\\leftarrow$ | $\\rightarrow$ quasar",
+              fontsize=6.0, color="0.35", ha="left", va="bottom")
+    ax_a.set_xscale("log")
+    ax_a.set_xlim(x_dorm, lam_edges[-1])
+    ax_a.set_ylim(0.0, 1.0)
+    ax_a.set_xlabel(r"$\lambda_{\rm Edd} = \dot M_{\rm BH}/\dot M_{\rm Edd}$")
+    ax_a.set_ylabel(r"median $f_{\rm esc}$ (resolved)")
+    ax_a.set_title(
+        rf"$10^{{{REF_MASS[0]:.2f}}}$-$10^{{{REF_MASS[1]:.2f}}}\,M_\odot$",
+        fontsize=7.5, pad=6.0)
+    ax_a.tick_params(which="both", direction="in", top=True, right=True)
+    ax_a.yaxis.set_minor_locator(mticker.MultipleLocator(0.05))
+
+    # Right: the same quantity the left panel establishes, applied across mass
+    # and redshift -- the change in median f_esc on crossing the TNG feedback
+    # threshold. An earlier version differenced the top and bottom Mdot
+    # quartiles, which mixed a statistical ranking into a figure whose other
+    # half is expressed in physical units, and imposed a 25% cut of our own.
+    for snap in SNAPS:
+        z = float(payload[f"snap{snap:03d}_z"])
+        lm_s = payload[f"snap{snap:03d}_logm"]
+        fe_s = payload[f"snap{snap:03d}_fesc"]
+        md_s = payload[f"snap{snap:03d}_mdot"] * MDOT_UNIT_MSUN_PER_YR
+        mb_s = payload[f"snap{snap:03d}_mbh"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam_s = md_s / (EDD_COEFF_MSUN_PER_YR * mb_s)
+        live_s = np.isfinite(lam_s) & (lam_s > 0)
+        cent = 0.5 * (LOGM_EDGES[1:] + LOGM_EDGES[:-1])
+        diff = np.full(cent.size, np.nan)
+        pval = np.full(cent.size, np.nan)
+        n_kin = np.zeros(cent.size)
+        for i, (lo_e, hi_e) in enumerate(zip(LOGM_EDGES[:-1], LOGM_EDGES[1:])):
+            in_bin = (lm_s >= lo_e) & (lm_s < hi_e) & live_s
+            hi_l = in_bin & (lam_s >= TNG_MODE_LAMBDA)
+            lo_l = in_bin & (lam_s < TNG_MODE_LAMBDA)
+            if (np.count_nonzero(hi_l) < MIN_PER_QUARTILE
+                    or np.count_nonzero(lo_l) < MIN_PER_QUARTILE):
+                continue
+            diff[i] = np.median(fe_s[hi_l]) - np.median(fe_s[lo_l])
+            pval[i] = ks_2samp(fe_s[lo_l], fe_s[hi_l]).pvalue
+            n_kin[i] = np.count_nonzero(lo_l)
+        ok = np.isfinite(diff)
+        xx = 10.0**cent
+        ax_d.plot(xx[ok], diff[ok], "-", lw=1.5, color=cmap(norm(z)))
+        # No significance markers: with 1e5-1e6 halos per bin a KS test rejects
+        # a common distribution essentially always (p underflows to 0 in places),
+        # so the marker would report sample size rather than anything useful.
+        # The effect size plotted here is the informative quantity.
+        # Filled where the kinetic mode is well sampled, open where it rests on
+        # fewer than 200 halos -- above ~10^11.5 almost every black hole is in
+        # the quasar mode, so those points are the fragile ones.
+        solid = ok & (n_kin >= 200)
+        thin = ok & (n_kin < 200)
+        ax_d.plot(xx[solid], diff[solid], "o", ms=3.2, lw=0, color=cmap(norm(z)))
+        ax_d.plot(xx[thin], diff[thin], "o", ms=3.2, mfc="white",
+                  mec=cmap(norm(z)), mew=0.9, lw=0)
+    ax_d.axhline(0.0, color="0.5", lw=0.8)
+    # Open-vs-filled meaning (kinetic mode sampled by <200 halos) is explained
+    # in the caption, not on the panel.
+    ax_d.set_xscale("log")
+    ax_d.set_xlim(10.0 ** LOGM_EDGES[0], 10.0 ** LOGM_EDGES[-1])
+    ax_d.set_xlabel(r"$M_{\rm halo}\ [{\rm M}_\odot]$")
+    ax_d.set_ylabel(r"$\Delta f_{\rm esc}$ (quasar $-$ kinetic mode)")
+    ax_d.tick_params(which="both", direction="in", top=True, right=True)
+
+    pos = ax_d.get_position()
+    fig.subplots_adjust(left=0.075, right=0.985, bottom=0.155, top=0.855)
+    pos = ax_d.get_position()
+    cax = fig.add_axes([pos.x0, pos.y1, pos.width, 0.018])
+    cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax,
+                        orientation="horizontal")
+    cbar.set_ticks(REDSHIFT_TICKS); cbar.set_ticklabels(REDSHIFT_TICK_LABELS)
+    cbar.ax.xaxis.set_ticks_position("top"); cbar.ax.xaxis.set_label_position("top")
+    cbar.ax.tick_params(labelsize=6.6)
+    cbar.set_label("Redshift", labelpad=2, fontsize=7.5)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "fig21_bh_activity_fesc_split.png"
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))
+    plt.close(fig)
+    print(f"[write] {out}", flush=True)
+
+    # Sync explicitly: this figure previously had no copy step, so text/fig
+    # silently kept an older render.
+    import shutil
+
+    text_fig = ROOT / "text" / "fig" / "fig21_bh_activity_fesc_split.pdf"
+    shutil.copy2(out.with_suffix(".pdf"), text_fig)
+    print(f"[sync] {text_fig}", flush=True)
+
+
+def eddington_ratio(payload: dict[str, np.ndarray], snap: int):
+    md = payload[f"snap{snap:03d}_mdot"] * MDOT_UNIT_MSUN_PER_YR
+    mb = payload[f"snap{snap:03d}_mbh"]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lam = md / (EDD_COEFF_MSUN_PER_YR * mb)
+    return lam, np.isfinite(lam) & (lam > 0)
+
+
+def mode_difference(logm: np.ndarray, fesc: np.ndarray, lam: np.ndarray, live: np.ndarray):
+    """Median f_esc in the quasar mode minus the kinetic mode, per mass bin.
+
+    Returns the difference and the kinetic-side count, which is what decides
+    whether a point is trustworthy at the massive end.
+    """
+    cent = 0.5 * (LOGM_EDGES[1:] + LOGM_EDGES[:-1])
+    diff = np.full(cent.size, np.nan)
+    n_kin = np.zeros(cent.size)
+    finite = np.isfinite(fesc)  # DTM carries NaN for the few gid-unmatched halos
+    for i, (lo_e, hi_e) in enumerate(zip(LOGM_EDGES[:-1], LOGM_EDGES[1:])):
+        in_bin = (logm >= lo_e) & (logm < hi_e) & live & finite
+        hi_l = in_bin & (lam >= TNG_MODE_LAMBDA)
+        lo_l = in_bin & (lam < TNG_MODE_LAMBDA)
+        if (np.count_nonzero(hi_l) < MIN_PER_QUARTILE
+                or np.count_nonzero(lo_l) < MIN_PER_QUARTILE):
+            continue
+        diff[i] = np.median(fesc[hi_l]) - np.median(fesc[lo_l])
+        n_kin[i] = np.count_nonzero(lo_l)
+    return cent, diff, n_kin
+
+
+def plot_compare(payload: dict[str, np.ndarray]) -> None:
+    """The accretion-state signal of Figure 17, with and without dust.
+
+    Left and middle repeat the two panels of the paper figure for gid-matched
+    halos of both radiative transfer configurations (solid: dust-free, dashed:
+    dust).  Right gives the reason the two agree where they agree: the LyC dust
+    transmission of the same halos, split by feedback mode, which stays within
+    a per cent of unity below ~10^11.3 Msun and only bites above it.
+    """
+    setup_style()
+    cmap, norm = redshift_cmap_norm()
+    fig, (ax_a, ax_d, ax_t) = plt.subplots(1, 3, figsize=(10.4, 3.05),
+                                           gridspec_kw={"wspace": 0.27})
+    lam_c = np.sqrt(LAMBDA_EDGES[1:] * LAMBDA_EDGES[:-1])
+    summary: list[str] = []
+
+    for snap in SNAPS:
+        z = float(payload[f"snap{snap:03d}_z"])
+        lm = payload[f"snap{snap:03d}_logm"]
+        lam, live = eddington_ratio(payload, snap)
+        color = cmap(norm(z))
+        base = (lm >= REF_MASS[0]) & (lm < REF_MASS[1])
+        if np.count_nonzero(base) < 400:
+            continue
+
+        # (a) The lambda_Edd relation, both configurations.
+        for variant, style in (("dustfree", "-"), ("dtm", "--")):
+            fe = payload[f"snap{snap:03d}_fesc_{variant}"]
+            med = np.array([
+                np.median(fe[base & live & (lam >= a_) & (lam < b_)])
+                if np.count_nonzero(base & live & (lam >= a_) & (lam < b_)) >= MIN_PER_QUARTILE
+                else np.nan
+                for a_, b_ in zip(LAMBDA_EDGES[:-1], LAMBDA_EDGES[1:])])
+            ok = np.isfinite(med)
+            ax_a.plot(lam_c[ok], med[ok], style, lw=1.35, color=color)
+
+        # (b) The mode difference, both configurations.  Dust is carried by the
+        # line style alone; filled versus open keeps the meaning it has in the
+        # paper figure, a kinetic side sampled by at least 200 halos.
+        diffs = {}
+        for variant, style in (("dustfree", "-"), ("dtm", "--")):
+            fe = payload[f"snap{snap:03d}_fesc_{variant}"]
+            cent, diff, n_kin = mode_difference(lm, fe, lam, live)
+            diffs[variant] = diff
+            ok = np.isfinite(diff)
+            xx = 10.0**cent
+            ax_d.plot(xx[ok], diff[ok], style, lw=1.4, color=color)
+            solid = ok & (n_kin >= 200)
+            thin = ok & (n_kin < 200)
+            ax_d.plot(xx[solid], diff[solid], "o", ms=3.0, lw=0, color=color)
+            ax_d.plot(xx[thin], diff[thin], "o", ms=3.0, lw=0, mfc="white",
+                      mec=color, mew=0.9)
+
+        # (c) Dust transmission of the same halos, per mode.
+        fe_df = payload[f"snap{snap:03d}_fesc_dustfree"]
+        fe_dt = payload[f"snap{snap:03d}_fesc_dtm"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            trans = np.where(fe_df > 0.0, fe_dt / fe_df, np.nan)
+        cent = 0.5 * (LOGM_EDGES[1:] + LOGM_EDGES[:-1])
+        for mode, style in (("quasar", "-"), ("kinetic", "--")):
+            keep = live & (lam >= TNG_MODE_LAMBDA if mode == "quasar" else lam < TNG_MODE_LAMBDA)
+            med = np.array([
+                np.nanmedian(trans[keep & (lm >= lo_e) & (lm < hi_e)])
+                if np.count_nonzero(keep & (lm >= lo_e) & (lm < hi_e)) >= MIN_PER_QUARTILE
+                else np.nan
+                for lo_e, hi_e in zip(LOGM_EDGES[:-1], LOGM_EDGES[1:])])
+            ok = np.isfinite(med)
+            ax_t.plot(10.0 ** cent[ok], med[ok], style, lw=1.35, color=color)
+
+        band = base & live
+        t_band = np.nanmedian(trans[band]) if np.count_nonzero(band) else np.nan
+        with np.errstate(invalid="ignore"):
+            d_df = np.nanmax(np.abs(diffs["dustfree"]))
+            d_dt = np.nanmax(np.abs(diffs["dtm"]))
+        summary.append(
+            f"  z={z:5.2f}  band transmission={t_band:.3f}   "
+            f"max |delta f_esc|: dust-free={d_df:.3f}  dust={d_dt:.3f}"
+        )
+
+    ax_a.axvline(TNG_MODE_LAMBDA, color="0.45", lw=0.8, ls=":")
+    ax_a.text(TNG_MODE_LAMBDA * 1.25, 0.06, "kinetic $\\leftarrow$ | $\\rightarrow$ quasar",
+              fontsize=6.0, color="0.35", ha="left", va="bottom")
+    ax_a.set_xscale("log")
+    ax_a.set_xlim(LAMBDA_EDGES[0] / 1.5, LAMBDA_EDGES[-1])
+    ax_a.set_ylim(0.0, 1.0)
+    ax_a.set_xlabel(r"$\lambda_{\rm Edd} = \dot M_{\rm BH}/\dot M_{\rm Edd}$")
+    ax_a.set_ylabel(r"median $f_{\rm esc}^{\rm halo}$")
+    ax_a.set_title(rf"$10^{{{REF_MASS[0]:.2f}}}$-$10^{{{REF_MASS[1]:.2f}}}\,M_\odot$",
+                   fontsize=7.5, pad=6.0)
+    ax_a.text(0.04, 0.055, "solid: dust free    dashed: dust", transform=ax_a.transAxes,
+              ha="left", va="bottom", fontsize=6.4, color="0.35")
+
+    ax_d.axhline(0.0, color="0.5", lw=0.8)
+    ax_d.set_xscale("log")
+    ax_d.set_xlim(10.0 ** LOGM_EDGES[0], 10.0 ** LOGM_EDGES[-1])
+    ax_d.set_xlabel(r"$M_{\rm halo}\ [{\rm M}_\odot]$")
+    ax_d.set_ylabel(r"$\Delta f_{\rm esc}^{\rm halo}$ (quasar $-$ kinetic mode)")
+    ax_d.text(0.04, 0.94, "solid: dust free    dashed: dust", transform=ax_d.transAxes,
+              ha="left", va="top", fontsize=6.4, color="0.35")
+
+    ax_t.axhline(1.0, color="0.5", lw=0.8)
+    ax_t.set_xscale("log")
+    ax_t.set_xlim(10.0 ** LOGM_EDGES[0], 10.0 ** LOGM_EDGES[-1])
+    ax_t.set_ylim(0.0, 1.05)
+    ax_t.set_xlabel(r"$M_{\rm halo}\ [{\rm M}_\odot]$")
+    ax_t.set_ylabel(r"$f_{\rm esc}^{\rm halo}/f_{\rm esc}^{\rm halo,\,dust free}$")
+    ax_t.text(0.04, 0.115, "solid: quasar mode    dashed: kinetic mode",
+              transform=ax_t.transAxes, ha="left", va="bottom", fontsize=6.4, color="0.35")
+
+    for ax in (ax_a, ax_d, ax_t):
+        ax.tick_params(which="both", direction="in", top=True, right=True)
+    ax_a.yaxis.set_minor_locator(mticker.MultipleLocator(0.05))
+    ax_t.yaxis.set_minor_locator(mticker.MultipleLocator(0.05))
+
+    fig.subplots_adjust(left=0.055, right=0.99, bottom=0.15, top=0.855)
+    pos = ax_t.get_position()
+    cax = fig.add_axes([pos.x0, pos.y1, pos.width, 0.018])
+    cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax,
+                        orientation="horizontal")
+    cbar.set_ticks(REDSHIFT_TICKS); cbar.set_ticklabels(REDSHIFT_TICK_LABELS)
+    cbar.ax.xaxis.set_ticks_position("top"); cbar.ax.xaxis.set_label_position("top")
+    cbar.ax.tick_params(labelsize=6.6)
+    cbar.set_label("Redshift", labelpad=2, fontsize=7.5)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "fig21b_bh_activity_fesc_dust_compare.png"
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))
+    plt.close(fig)
+    print("[dust compare] reference band " +
+          f"10^{REF_MASS[0]:.2f}-10^{REF_MASS[1]:.2f} Msun", flush=True)
+    for line in summary:
+        print(line, flush=True)
+    print(f"[write] {out}", flush=True)
+
+
+VIOLIN_MAX_N = 30_000  # per side, subsampled for the KDE -- the shape does
+# not change past a few thousand points and 3e5 is slow to fit.
+VIOLIN_HALF_WIDTH = 0.42
+
+
+def _half_violin(ax, x0: float, vals: np.ndarray, side: str, color, alpha: float,
+                 scale: float = 1.0):
+    """One half of a split violin: kinetic to the left of x0, quasar to the
+    right, sharing the same center line so redshift stays a single x axis
+    instead of a pair of dodged bars per epoch. ``scale`` rescales the
+    resolved f_esc values plotted (e.g. F_ESC_ISM, to show total f_esc)."""
+    from scipy.stats import gaussian_kde
+
+    vals = vals[np.isfinite(vals)]
+    if vals.size < 20:
+        return None
+    vals = np.clip(vals, 0.0, 1.0) * scale
+    kde = gaussian_kde(vals)
+    y = np.linspace(0.0, scale, 200)
+    dens = kde(y)
+    dens = dens / dens.max() * VIOLIN_HALF_WIDTH
+    base = np.full_like(y, x0)
+    xs = x0 - dens if side == "left" else x0 + dens
+    lo, hi = (xs, base) if side == "left" else (base, xs)
+    ax.fill_betweenx(y, lo, hi, facecolor=color, edgecolor="0.15",
+                     lw=0.7, alpha=alpha, zorder=2)
+    return float(np.median(vals))
+
+
+def plot_violin(payload: dict[str, np.ndarray]) -> None:
+    """Full f_esc distributions, kinetic vs quasar mode, across every
+    redshift the measurement supports, at the same reference band
+    (10^10.75-10^11.25 Msun) used by the left panel of
+    Figure~\\ref{fig:bh_activity_split}.
+
+    Split violins (kinetic to the left of each redshift's tick, quasar to
+    the right) so the whole SNAPS redshift range is one axis instead of a
+    handful of separately chosen epochs -- the mode-difference figures only
+    ever show the two medians, this shows what they are standing in for at
+    every epoch, not a chosen few.
+    """
+    setup_style()
+    cmap, norm = redshift_cmap_norm()
+    rng = np.random.default_rng(0)
+    fig, ax = plt.subplots(figsize=(7.05, 3.15))
+
+    zs, zticks = [], []
+    for i, snap in enumerate(SNAPS):
+        z = float(payload[f"snap{snap:03d}_z"])
+        zs.append(z)
+        lm = payload[f"snap{snap:03d}_logm"].astype(np.float64)
+        fe = payload[f"snap{snap:03d}_fesc"].astype(np.float64)
+        md = payload[f"snap{snap:03d}_mdot"].astype(np.float64) * MDOT_UNIT_MSUN_PER_YR
+        mb = payload[f"snap{snap:03d}_mbh"].astype(np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam = md / (EDD_COEFF_MSUN_PER_YR * mb)
+        live = np.isfinite(lam) & (lam > 0)
+        base = (lm >= REF_MASS[0]) & (lm < REF_MASS[1]) & live
+        color = cmap(norm(z))
+        ax.axvline(i, color="0.85", lw=0.6, zorder=1)
+
+        for mode, side, alpha in (("kinetic", "left", 0.50), ("quasar", "right", 0.95)):
+            sel = base & ((lam < TNG_MODE_LAMBDA) if mode == "kinetic" else (lam >= TNG_MODE_LAMBDA))
+            vals = fe[sel]
+            if vals.size > VIOLIN_MAX_N:
+                vals = rng.choice(vals, size=VIOLIN_MAX_N, replace=False)
+            med = _half_violin(ax, i, vals, side, color, alpha)
+            if med is not None:
+                xa, xb = (i - VIOLIN_HALF_WIDTH, i) if side == "left" else (i, i + VIOLIN_HALF_WIDTH)
+                ax.plot([xa, xb], [med, med], color="0.1", lw=1.6, zorder=3)
+        zticks.append(f"$z={z:.2f}$")
+
+    ax.set_xticks(range(len(SNAPS)))
+    ax.set_xticklabels(zticks, fontsize=8.4)
+    ax.set_xlim(-0.75, len(SNAPS) - 0.25)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_ylabel(r"$f_{\rm esc}^{\rm halo}$ (resolved)")
+    ax.set_title(
+        rf"$10^{{{REF_MASS[0]:.2f}}}$-$10^{{{REF_MASS[1]:.2f}}}\,M_\odot$, "
+        r"left half kinetic, right half quasar", fontsize=9.0, pad=6.0)
+    ax.tick_params(which="both", direction="in", top=True, right=True)
+
+    from matplotlib.patches import Patch
+
+    handles = [
+        Patch(facecolor="0.5", alpha=0.50, edgecolor="0.15", label="kinetic"),
+        Patch(facecolor="0.5", alpha=0.95, edgecolor="0.15", label="quasar"),
+    ]
+    ax.legend(handles=handles, loc="lower right", fontsize=7.8,
+              handlelength=1.4, borderpad=0.35, labelspacing=0.3)
+
+    fig.subplots_adjust(left=0.08, right=0.985, bottom=0.12, top=0.87)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "fig21e_bh_activity_fesc_violin.png"
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))
+    plt.close(fig)
+    print(f"[write] {out}", flush=True)
+
+    import shutil
+
+    text_fig = ROOT / "text" / "fig" / "fig21e_bh_activity_fesc_violin.pdf"
+    shutil.copy2(out.with_suffix(".pdf"), text_fig)
+    print(f"[sync] {text_fig}", flush=True)
+
+
+def plot_mode_diff(payload: dict[str, np.ndarray]) -> None:
+    """Standalone version of the right panel of Figure~\\ref{fig:bh_activity_split}.
+
+    Same measurement (median f_esc across the kinetic-to-quasar threshold,
+    against halo mass, from 10^9.5 Msun to the top of the box), solid for
+    the dust-free variant and dashed for DTM, both from the same gid-matched
+    cache used by the mass-grid figure.
+    """
+    setup_style()
+    cmap, norm = redshift_cmap_norm()
+    fig, ax = plt.subplots(figsize=(3.6, 3.05))
+    fig.subplots_adjust(left=0.185, right=0.97, bottom=0.155, top=0.845)
+
+    x_max = 10.0 ** LOGM_EDGES[0]
+    for snap in SNAPS:
+        z = float(payload[f"snap{snap:03d}_z"])
+        lm = payload[f"snap{snap:03d}_logm"]
+        md = payload[f"snap{snap:03d}_mdot"] * MDOT_UNIT_MSUN_PER_YR
+        mb = payload[f"snap{snap:03d}_mbh"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam = md / (EDD_COEFF_MSUN_PER_YR * mb)
+        live = np.isfinite(lam) & (lam > 0)
+        color = cmap(norm(z))
+
+        for field, style in (("fesc", "-"), ("fesc_dtm", "--")):
+            fe = payload[f"snap{snap:03d}_{field}"]
+            cent, diff, n_kin = mode_difference(lm, fe, lam, live)
+            ok = np.isfinite(diff)
+            xx = 10.0 ** cent
+            ax.plot(xx[ok], diff[ok], style, lw=1.5, color=color)
+            solid_pts = ok & (n_kin >= 200)
+            thin_pts = ok & (n_kin < 200)
+            ax.plot(xx[solid_pts], diff[solid_pts], "o", ms=3.2, lw=0, color=color)
+            ax.plot(xx[thin_pts], diff[thin_pts], "o", ms=3.2, lw=0, mfc="white",
+                    mec=color, mew=0.9)
+            if np.count_nonzero(ok):
+                x_max = max(x_max, float(xx[ok].max()))
+
+    ax.axhline(0.0, color="0.5", lw=0.8)
+    ax.set_xscale("log")
+    # Crop to where a point is actually drawn: above ~10^11.9 Msun no
+    # snapshot has 25+ halos on both sides of the mode threshold in the same
+    # bin, so the upper decade of LOGM_EDGES is empty and not worth showing.
+    ax.set_xlim(10.0 ** LOGM_EDGES[0], x_max * 10.0 ** 0.15)
+    ax.set_xlabel(r"$M_{\rm halo}\ [{\rm M}_\odot]$")
+    ax.set_ylabel(r"$\Delta f_{\rm esc}^{\rm halo}$ (quasar $-$ kinetic mode)")
+    ax.tick_params(which="both", direction="in", top=True, right=True)
+
+    variant_handles = [
+        plt.Line2D([], [], color="0.25", lw=1.6, ls="-", label="dust free"),
+        plt.Line2D([], [], color="0.25", lw=1.6, ls="--", label="DTM"),
+    ]
+    ax.legend(handles=variant_handles, loc="upper left", fontsize=7.6,
+              handlelength=1.7, borderpad=0.30, labelspacing=0.28, frameon=False)
+
+    pos = ax.get_position()
+    cax = fig.add_axes([pos.x0, pos.y1, pos.width, 0.03])
+    cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax,
+                        orientation="horizontal")
+    cbar.ax.xaxis.set_ticks_position("top"); cbar.ax.xaxis.set_label_position("top")
+    cbar.ax.tick_params(labelsize=6.6)
+    cbar.set_label("Redshift", labelpad=2, fontsize=7.5)
+    # Crop to the range actually plotted, same convention as fig21c, instead
+    # of showing the full 5-15 scale when only SNAPS' 4.75-8.9 is used.
+    zs = [float(payload[f"snap{s_:03d}_z"]) for s_ in SNAPS]
+    zlo, zhi = min(zs) - 0.15, max(zs) + 0.15
+    cbar.ax.set_xlim(zlo, zhi)
+    keep = [(t, l) for t, l in zip(REDSHIFT_TICKS, REDSHIFT_TICK_LABELS) if zlo <= t <= zhi]
+    cbar.set_ticks([t for t, _ in keep])
+    cbar.set_ticklabels([l for _, l in keep])
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "fig21d_bh_activity_fesc_mode_diff.png"
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))
+    plt.close(fig)
+    print(f"[write] {out}", flush=True)
+
+    import shutil
+
+    text_fig = ROOT / "text" / "fig" / "fig21d_bh_activity_fesc_mode_diff.pdf"
+    shutil.copy2(out.with_suffix(".pdf"), text_fig)
+    print(f"[sync] {text_fig}", flush=True)
+
+
+# Spans the full window, from below the black-hole seeding mass to the most
+# massive halo in the box. The first two panels are where the measurement
+# switches on, the last is where the kinetic side runs out.
+# 2026-08-11/12. Two changes from the earlier list.
+#
+# (1) It used to carry REF_MASS (10.75-11.25) as an extra entry laid on top
+#     of an otherwise clean partition, so that band double-counted halos
+#     with both of its neighbours and the grid read as mislabeled. Dropped.
+#
+# (2) Regrouped into low / intermediate / high (Aaron). The boundaries are
+#     measured, not round numbers -- see the occupation and quasar-fraction
+#     diagnostic:
+#       * BH occupation is a step function in halo mass and is essentially
+#         redshift-independent: it crosses 5% at logM = 10.56 and 95% at
+#         logM = 10.94 at every epoch here. So 10.5 is where black holes
+#         first exist at all, and the AGN mechanism simply cannot operate
+#         below it (f_occ = 0.002 at z = 4.75, and the measured mode gap
+#         there scatters around zero, -0.002 to +0.078, i.e. noise).
+#       * Above logM = 11.5 escape has saturated: the median resolved
+#         f_esc is 0.95-0.97 and the mode gap collapses to +0.003..+0.015,
+#         because both modes are already near the ceiling. Essentially every
+#         black hole there is also accreting in the quasar mode, so the
+#         kinetic comparison sample runs out (0-88 halos per epoch).
+#     Between them, 10.5-11.5, black holes are present and escape still has
+#     headroom, which is where the whole effect lives (+0.078..+0.255).
+#
+# Cost of the 3-way grouping, for the record: the previous 4-band split
+# resolved the peak (10^11.0-10^11.5, +0.325 at z = 5.0) separately from the
+# saturated tail, whereas "intermediate" now averages the rising part in
+# with the peak and reports +0.255 (at z = 6.0). Restore the 4-band version
+# by splitting the intermediate entry at 11.00 if that resolution is wanted.
+# The pooled "all halos" panel was dropped 2026-08-12: with the three groups
+# separated it only re-showed their sum, which is dominated by the low group
+# (it holds >90% of the halos) and so duplicated that panel closely.
+MASS_GRID_BANDS = (
+    (9.50, 10.50, "$M_{\\rm halo} < 10^{10.5}\\,{\\rm M}_\\odot$"),
+    (10.50, 11.50, "$M_{\\rm halo} = 10^{10.5}$--$10^{11.5}\\,{\\rm M}_\\odot$"),
+    (11.50, 13.50, "$M_{\\rm halo} \\geq 10^{11.5}\\,{\\rm M}_\\odot$"),
+)
+# Panel the kinetic/quasar threshold annotation goes in. It sat in the first
+# panel while that was the pooled one; the intermediate group is where the
+# mode contrast actually lives, so it belongs there now.
+MASS_GRID_MODE_LABEL_PANEL = 1
+# Outside-the-panel type (axis labels, tick labels) for the mass-grid
+# figures, sized so it renders at the same on-page size as
+# fig08c_mhalo_ndot_density_atlas.pdf (12.39pt effective) once LaTeX scales
+# this PDF to \textwidth. Set here rather than in setup_style(), which is
+# shared with the other Figure 21 panels in this file.
+AXLABEL_FS = 12.88
+TICKLABEL_FS = 11.27
+
+
+def plot_mass_grid(payload: dict[str, np.ndarray]) -> None:
+    """Diagnostic: the left-panel measurement repeated in every mass band.
+
+    Answers "why only one band?" and shows where the measurement switches on
+    and where it runs out. Each panel carries a short attached counts panel
+    (same convention as the bottom row of the global-emissivity overview),
+    giving N_halo per Eddington-ratio bin rather than one pooled number, so
+    the reader can see which points of the curve above it are trustworthy.
+    """
+    setup_style()
+    cmap, norm = redshift_cmap_norm()
+    lam_edges = LAMBDA_EDGES
+    lam_c = np.sqrt(lam_edges[1:] * lam_edges[:-1])
+    # No-black-hole dashes sit on the left spine (set as the panel's left
+    # xlim below) and grow inward, so they stay inside the axes and never
+    # overlap the y tick labels of the first column.
+    x_dorm = lam_edges[0] / 3.0
+    nobh_x0, nobh_x1 = x_dorm, x_dorm * 1.5
+
+    # Single row: the three groups sit side by side, low to high across.
+    ncol = 3
+    nrow = int(np.ceil(len(MASS_GRID_BANDS) / ncol))
+    fig = plt.figure(figsize=(7.05, 3.35 * nrow))
+    # bottom/left raised from 0.075/0.095: this figure is saved without
+    # bbox_inches="tight", so the margins are the only room the axis labels
+    # get, and at the enlarged (fig08c-matched) type the old bottom margin
+    # was ~0.25in, which clipped the lambda_Edd label off the canvas.
+    outer = fig.add_gridspec(nrow, ncol, wspace=0.0, hspace=0.0,
+                             left=0.115, right=0.985, bottom=0.135, top=0.985)
+
+    ax0 = axc0 = None
+    for i, (lo_m, hi_m, label) in enumerate(MASS_GRID_BANDS):
+        inner = outer[i // ncol, i % ncol].subgridspec(
+            2, 1, height_ratios=[1.0, 0.36], hspace=0.0)
+        ax = fig.add_subplot(inner[0], sharey=ax0)
+        axc = fig.add_subplot(inner[1], sharex=ax, sharey=axc0)
+        if ax0 is None:
+            ax0, axc0 = ax, axc
+
+        for snap in SNAPS:
+            z = float(payload[f"snap{snap:03d}_z"])
+            lm = payload[f"snap{snap:03d}_logm"]
+            fe = payload[f"snap{snap:03d}_fesc"]
+            fe_dt = payload[f"snap{snap:03d}_fesc_dtm"]
+            md = payload[f"snap{snap:03d}_mdot"] * MDOT_UNIT_MSUN_PER_YR
+            mb = payload[f"snap{snap:03d}_mbh"]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lam = md / (EDD_COEFF_MSUN_PER_YR * mb)
+            live = np.isfinite(lam) & (lam > 0)
+            base = (lm >= lo_m) & (lm < hi_m)
+            if np.count_nonzero(base) < 400:
+                continue
+            cnt = np.array([
+                np.count_nonzero(base & live & (lam >= a_) & (lam < b_))
+                for a_, b_ in zip(lam_edges[:-1], lam_edges[1:])], dtype=float)
+            med = F_ESC_ISM * np.array([
+                np.median(fe[base & live & (lam >= a_) & (lam < b_)])
+                if c >= MIN_PER_QUARTILE else np.nan
+                for c, (a_, b_) in zip(cnt, zip(lam_edges[:-1], lam_edges[1:]))])
+            # DTM (dust) counterpart, same gid selection and bins, drawn
+            # dashed over the dust-free solid line -- how far dust closes
+            # the accretion-state gap the top panels of Figure 17 raised.
+            med_dtm = F_ESC_ISM * np.array([
+                np.nanmedian(fe_dt[base & live & (lam >= a_) & (lam < b_)])
+                if c >= MIN_PER_QUARTILE else np.nan
+                for c, (a_, b_) in zip(cnt, zip(lam_edges[:-1], lam_edges[1:]))])
+            if np.count_nonzero(np.isfinite(med)) < 2:
+                continue
+            color = cmap(norm(z))
+            ax.plot(lam_c, med, color=color, lw=MASS_GRID_LW,
+                    path_effects=line_outline(MASS_GRID_LW), zorder=3.0)
+            ok_dtm = np.isfinite(med_dtm)
+            if np.count_nonzero(ok_dtm) >= 2:
+                ax.plot(lam_c[ok_dtm], med_dtm[ok_dtm], color=color, lw=MASS_GRID_LW,
+                        ls=(0, (4.0, 2.2)),
+                        path_effects=line_outline(MASS_GRID_LW), zorder=2.8)
+            axc.plot(lam_c[cnt > 0], cnt[cnt > 0], color=color,
+                     lw=MASS_GRID_COUNT_LW,
+                     path_effects=line_outline(MASS_GRID_COUNT_LW, extra=1.15),
+                     zorder=3.0)
+
+            # Halos with no black hole at all, same convention as the main
+            # figure's left panel but drawn as a short dash on the left
+            # spine instead of a marker, since six panels of squares at
+            # different heights read as clutter.
+            nobh = base & (mb <= 0)
+            if np.count_nonzero(nobh) >= MIN_PER_QUARTILE:
+                y0 = F_ESC_ISM * float(np.median(fe[nobh]))
+                ax.plot([nobh_x0, nobh_x1], [y0, y0], color=color,
+                        lw=MASS_GRID_LW, solid_capstyle="butt",
+                        path_effects=line_outline(MASS_GRID_LW),
+                        zorder=4.0)
+
+        txt = label or f"$M_{{\\rm halo}} = 10^{{{lo_m:.2f}}}$--$10^{{{hi_m:.2f}}}\\,M_\\odot$"
+        # No background box (2026-08-12, was a white bbox): a white text
+        # outline instead, same convention as the kinetic/quasar labels,
+        # since the low-mass band's faintest curve dips through this corner.
+        ax.annotate(txt, (0.035, 0.035), xycoords="axes fraction", fontsize=9.0,
+                    ha="left", va="bottom", zorder=6.0,
+                    path_effects=[pe.withStroke(linewidth=4.2, foreground="white")])
+
+        for a in (ax, axc):
+            # Dash-dot, distinct from the colored dashed (DTM) curves.
+            a.axvline(TNG_MODE_LAMBDA, color="0.35", lw=0.9, ls="-.")
+            a.set_xscale("log")
+            a.set_axisbelow(True)
+            a.yaxis.grid(True, which="major", color=PANEL_GRID, lw=0.50, alpha=0.92)
+            a.tick_params(which="both", direction="in", top=False, right=False,
+                          color="black", labelcolor="black", labelsize=TICKLABEL_FS)
+            a.tick_params(which="major", length=5.0, width=1.10)
+            a.tick_params(which="minor", length=2.7, width=0.78)
+            for spine in a.spines.values():
+                spine.set_color("black")
+                spine.set_linewidth(FRAME_LW)
+        # Headroom above the data (curves top out ~0.178) for the colorbar
+        # inset (first panel) and the kinetic/quasar label (intermediate
+        # panel). Trimmed from 1.32 (2026-08-12): that left more blank space
+        # above 0.18 than either actually needs.
+        # Top trimmed again from 1.19 (2026-08-12): the panel doesn't need to
+        # reach the 0.20 gridline, just clear the data (which tops out
+        # ~0.178) enough to hold the colorbar and the kinetic/quasar label.
+        ax.set_ylim(F_ESC_ISM * 0.34, F_ESC_ISM * 1.08)
+        ax.set_xlim(x_dorm, lam_edges[-1])
+        ax.tick_params(labelbottom=False)
+        axc.set_yscale("log")
+        axc.set_ylim(1.0, 3.0e6)
+        # Fixed rather than LogLocator(base=100): the locator's automatic
+        # thinning was dropping labels once the type got bigger, leaving
+        # only two on the axis. This pins all four decades it can show.
+        axc.yaxis.set_major_locator(mticker.FixedLocator([1.0, 1.0e2, 1.0e4, 1.0e6]))
+        axc.yaxis.set_minor_locator(mticker.LogLocator(base=10.0, subs=(1.0,), numticks=20))
+        # With a FixedLocator on the majors, matplotlib's default log minor
+        # formatter starts labelling the minor decades too, and tick_params
+        # (which defaults to which="major") does not suppress those on the
+        # inner columns.
+        axc.yaxis.set_minor_formatter(mticker.NullFormatter())
+        # Below this line the bin holds too few halos for a median, so the
+        # curve above it is blank there.
+        axc.axhline(MIN_PER_QUARTILE, color="0.55", lw=0.7, ls=":")
+
+        if i == MASS_GRID_MODE_LABEL_PANEL:
+            # Kinetic/quasar sides of the mode-switch threshold, in the
+            # intermediate panel only -- that is the group the mode contrast
+            # actually lives in, and repeating it in all three reads as
+            # clutter. Sits high, in the headroom above the data (curves top
+            # out ~0.178) and below the ylim ceiling, with a white text
+            # outline so it stays legible over the curves.
+            y_lab = F_ESC_ISM * 1.035
+            txt_fx = [pe.withStroke(linewidth=2.6, foreground="white")]
+            arrow_kw = dict(arrowstyle="-|>", color="0.3", lw=1.1,
+                            shrinkA=0, shrinkB=0,
+                            path_effects=[pe.withStroke(linewidth=2.6, foreground="white")])
+            ax.annotate("", xy=(TNG_MODE_LAMBDA * 0.55, y_lab),
+                        xytext=(TNG_MODE_LAMBDA * 0.88, y_lab),
+                        arrowprops=arrow_kw, zorder=5.0)
+            ax.annotate("kinetic", (TNG_MODE_LAMBDA * 0.50, y_lab),
+                        fontsize=9.5, color="0.25", ha="right", va="center",
+                        path_effects=txt_fx, zorder=5.0)
+            ax.annotate("", xy=(TNG_MODE_LAMBDA * 1.82, y_lab),
+                        xytext=(TNG_MODE_LAMBDA * 1.14, y_lab),
+                        arrowprops=arrow_kw, zorder=5.0)
+            ax.annotate("quasar", (TNG_MODE_LAMBDA * 2.00, y_lab),
+                        fontsize=9.5, color="0.25", ha="left", va="center",
+                        path_effects=txt_fx, zorder=5.0)
+
+        if i == 0:
+            variant_handles = [
+                plt.Line2D([], [], color="0.25", lw=1.6, ls="-", label="dust free"),
+                plt.Line2D([], [], color="0.25", lw=1.6, ls=(0, (4.0, 2.2)), label="DTM"),
+            ]
+            ax.legend(handles=variant_handles, loc="upper left",
+                      bbox_to_anchor=(0.015, 0.80), borderaxespad=0.0,
+                      fontsize=7.6, handlelength=1.7, borderpad=0.30,
+                      labelspacing=0.28, frameon=False)
+
+        if i % ncol == 0:
+            ax.set_ylabel(r"$\mathrm{Median}\ \ f_{\rm esc}$", fontsize=AXLABEL_FS)
+            axc.set_ylabel(r"$N_{\rm halo}$", fontsize=AXLABEL_FS * 10.0 / 12.0)
+            # Shared x so the two labels line up on one vertical line instead
+            # of matplotlib's per-axis auto-placement, which pushed "Median
+            # f_esc" further out than "N_halo" to clear its own (wider)
+            # tick labels.
+            ax.yaxis.set_label_coords(-0.22, 0.5)
+            axc.yaxis.set_label_coords(-0.22, 0.5)
+        else:
+            ax.tick_params(labelleft=False)
+            axc.tick_params(labelleft=False)
+        # Second clause covers a column that ends early, which happens
+        # whenever len(MASS_GRID_BANDS) is not a multiple of ncol: without
+        # it the last panel in that column keeps its tick labels suppressed
+        # even though no panel sits below it to carry them.
+        if i // ncol == nrow - 1 or i + ncol >= len(MASS_GRID_BANDS):
+            # Text only under the middle panel (was every column): one
+            # shared label instead of the same string repeated three times.
+            if i == 1:
+                axc.set_xlabel(r"$\lambda_{\rm Edd}$", fontsize=AXLABEL_FS)
+        else:
+            axc.tick_params(labelbottom=False)
+
+    sm = ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    # Inset in the first panel, in the headroom reserved above the data
+    # (ylim extends well past the curves' peak for exactly this) and clear
+    # of both the panel label above-left and the kinetic/quasar labels at
+    # the bottom -- the tick labels below a horizontal colorbar extend
+    # roughly 2.5x the bar's own height, which is what previously collided
+    # with the bottom-of-panel annotation.
+    # Raised to y=0.895 and thinned (was y=0.66, height 0.040): the ylim top
+    # trim to 1.08*F_ESC_ISM (2026-08-12) left only the ~12% of panel height
+    # above the data (which tops out ~0.877 in axes fraction there) for the
+    # bar and its label, versus the ~34% available at the old 1.19 ylim.
+    cax = ax0.inset_axes([0.46, 0.895, 0.51, 0.028])
+    cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
+    cb.set_label("Redshift", fontsize=7.6, labelpad=1.5)
+    cb.ax.xaxis.set_label_position("top")
+    cb.ax.tick_params(labelsize=7.2, length=2.0, width=0.7, pad=1.0)
+    cb.outline.set_linewidth(0.8)
+    # Keep the shared colour scale so a given z has the same colour as in
+    # every other figure, but crop the bar to the range actually plotted
+    # instead of showing mostly unused scale.
+    zs = [float(payload[f"snap{s_:03d}_z"]) for s_ in SNAPS]
+    zlo, zhi = min(zs) - 0.15, max(zs) + 0.15
+    cb.ax.set_xlim(zlo, zhi)  # horizontal bar, so the long axis is x
+    # Every integer redshift in range rather than the shared REDSHIFT_TICKS,
+    # which steps by 2 and so left only 5/7/9 once the bar was cropped to
+    # the plotted 4.75 <= z <= 8.90.
+    z_ticks = list(range(int(np.ceil(zlo)), int(np.floor(zhi)) + 1))
+    cb.set_ticks(z_ticks)
+    cb.set_ticklabels([str(t) for t in z_ticks])
+
+    out = OUT_DIR / "fig21c_bh_activity_fesc_massgrid.png"
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))
+    plt.close(fig)
+    print(f"[write] {out}", flush=True)
+
+    import shutil
+
+    text_fig = ROOT / "text" / "fig" / "fig21c_bh_activity_fesc_massgrid.pdf"
+    shutil.copy2(out.with_suffix(".pdf"), text_fig)
+    print(f"[sync] {text_fig}", flush=True)
+
+
+def plot_violin_mass_grid(payload: dict[str, np.ndarray]) -> None:
+    """The redshift-evolution violin (Figure~\\ref{fig:bh_massgrid}'s sibling)
+    repeated in every halo-mass band, same layout as
+    Figure~\\ref{fig:bh_massgrid}. Each panel is the full kinetic/quasar
+    f_esc distribution at every usable redshift, not just the two medians
+    plotted there.
+    """
+    setup_style()
+    cmap, norm = redshift_cmap_norm()
+    rng = np.random.default_rng(0)
+
+    # Single row: the three groups sit side by side, low to high across.
+    ncol = 3
+    nrow = int(np.ceil(len(MASS_GRID_BANDS) / ncol))
+    # sharey=True would link the y Locator/Formatter across every panel, so
+    # the explicit tick-label suppression below (needed to stop the top
+    # row's y=0.0 label overprinting the bottom row's y=1.0 at the shared
+    # border) silently loses to the shared formatter. Set ylim by hand
+    # instead and keep the axes independent.
+    fig, axes = plt.subplots(nrow, ncol, figsize=(7.05, 2.80 * nrow),
+                             sharex=True, sharey=False,
+                             gridspec_kw={"wspace": 0.0, "hspace": 0.0})
+    # reshape, not atleast_2d: for a single-column grid subplots() returns a
+    # 1-D array of length nrow, and atleast_2d would make that (1, nrow)
+    # instead of the (nrow, 1) the indexing below assumes.
+    axes = np.asarray(axes).reshape(nrow, ncol)
+
+    for i, (lo_m, hi_m, label) in enumerate(MASS_GRID_BANDS):
+        ax = axes[i // ncol, i % ncol]
+        for j, snap in enumerate(SNAPS):
+            z = float(payload[f"snap{snap:03d}_z"])
+            lm = payload[f"snap{snap:03d}_logm"].astype(np.float64)
+            fe = payload[f"snap{snap:03d}_fesc"].astype(np.float64)
+            fe_dt = payload[f"snap{snap:03d}_fesc_dtm"].astype(np.float64)
+            md = payload[f"snap{snap:03d}_mdot"].astype(np.float64) * MDOT_UNIT_MSUN_PER_YR
+            mb = payload[f"snap{snap:03d}_mbh"].astype(np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lam = md / (EDD_COEFF_MSUN_PER_YR * mb)
+            live = np.isfinite(lam) & (lam > 0)
+            base = (lm >= lo_m) & (lm < hi_m) & live
+            color = cmap(norm(z))
+            ax.axvline(j, color="0.88", lw=0.5, zorder=1)
+
+            for mode, side, alpha in (("kinetic", "left", 0.50), ("quasar", "right", 0.95)):
+                sel = base & ((lam < TNG_MODE_LAMBDA) if mode == "kinetic" else (lam >= TNG_MODE_LAMBDA))
+                vals = fe[sel]
+                if vals.size > VIOLIN_MAX_N:
+                    vals = rng.choice(vals, size=VIOLIN_MAX_N, replace=False)
+                med = _half_violin(ax, j, vals, side, color, alpha, scale=F_ESC_ISM)
+                xa, xb = (j - VIOLIN_HALF_WIDTH, j) if side == "left" else (j, j + VIOLIN_HALF_WIDTH)
+                if med is not None:
+                    ax.plot([xa, xb], [med, med], color="0.1", lw=1.3, ls="-", zorder=3)
+
+                dt_vals = fe_dt[sel & np.isfinite(fe_dt)]
+                if dt_vals.size >= MIN_PER_QUARTILE:
+                    med_dt = F_ESC_ISM * float(np.median(np.clip(dt_vals, 0.0, 1.0)))
+                    ax.plot([xa, xb], [med_dt, med_dt], color="0.1", lw=1.3, ls="--", zorder=3)
+
+        txt = label or f"$M_{{\\rm halo}} = 10^{{{lo_m:.2f}}}$--$10^{{{hi_m:.2f}}}\\,{{\\rm M}}_\\odot$"
+        # Bottom-left with a white text outline rather than top-left in a
+        # white box, matching the mass-grid figure. The violins taper to
+        # nothing down here, so this corner is the clearest one.
+        ax.annotate(txt, (0.035, 0.035), xycoords="axes fraction", fontsize=8.2,
+                    ha="left", va="bottom", zorder=6.0,
+                    path_effects=[pe.withStroke(linewidth=4.2, foreground="white")])
+        ax.set_axisbelow(True)
+        ax.yaxis.grid(True, which="major", color=PANEL_GRID, lw=0.50, alpha=0.92)
+        ax.tick_params(which="both", direction="in", top=False, right=False,
+                       color="black", labelcolor="black", labelsize=TICKLABEL_FS)
+        ax.tick_params(which="major", length=5.0, width=1.10)
+        for spine in ax.spines.values():
+            spine.set_color("black")
+            spine.set_linewidth(FRAME_LW)
+
+    zticks = [f"{float(payload[f'snap{s_:03d}_z']):.2f}" for s_ in SNAPS]
+    for i in range(nrow * ncol):
+        ax = axes[i // ncol, i % ncol]
+        if i >= len(MASS_GRID_BANDS):
+            ax.axis("off")
+            continue
+        ax.set_xlim(-0.75, len(SNAPS) - 0.25)
+        # Exactly the f_esc = 1 ceiling, no headroom: nothing can exceed it,
+        # so the 5% margin the panel used to carry was always empty.
+        ax.set_ylim(0.0, F_ESC_ISM)
+        if i // ncol == nrow - 1 or i + ncol >= len(MASS_GRID_BANDS):
+            ax.set_xticks(range(len(SNAPS)))
+            # Rotated: at two decimals, seven labels across a ~2.1in panel
+            # need ~2.1in of width laid flat, so horizontally they collide
+            # into one another. Rotating keeps them at the same type size as
+            # the rest of the figure instead of shrinking them to fit.
+            ax.set_xticklabels(zticks, rotation=55, ha="right",
+                               rotation_mode="anchor")
+            # Text only under the middle panel, matching the mass-grid
+            # figure: one shared label rather than three copies.
+            if i % ncol == ncol // 2:
+                ax.set_xlabel("Redshift", fontsize=AXLABEL_FS)
+            # sharex=True suppresses tick labels on every panel that is not
+            # the bottom of its column, and axis("off") on the empty grid
+            # slot below does not undo that -- so a column ending early
+            # (which happens whenever len(MASS_GRID_BANDS) is not a multiple
+            # of ncol) would show the xlabel with no numbers above it.
+            ax.tick_params(labelbottom=True)
+        if i % ncol == 0:
+            ax.set_ylabel(r"$f_{\rm esc}$", fontsize=AXLABEL_FS)
+        # hspace=0 puts the top row's y=0.0 exactly on the bottom row's
+        # y=F_ESC_ISM -- fix the ticks explicitly and drop the top row's
+        # bottom label so the two don't overprint.
+        yticks = [0.0, 0.05, 0.10, 0.15, F_ESC_ISM]
+        ax.set_yticks(yticks)
+        labels = [f"{t:.2f}" for t in yticks]
+        # Every row except the last shares its y=0.0 with the row below's
+        # y=F_ESC_ISM (hspace=0), so drop the lower label everywhere but the
+        # bottom. This used to test `== 0`, which was only correct while the
+        # grid had exactly two rows.
+        if i // ncol < nrow - 1:
+            labels[0] = ""
+        ax.set_yticklabels(labels)
+        if i % ncol != 0:
+            # sharey=False keeps each panel's formatter independent (needed
+            # for the border-label fix above), so the non-left columns'
+            # labels have to be hidden by hand instead of relying on the
+            # automatic sharey behaviour.
+            ax.tick_params(labelleft=False)
+
+    from matplotlib.patches import Patch
+
+    handles = [
+        Patch(facecolor="0.5", alpha=0.50, edgecolor="0.15", label="kinetic"),
+        Patch(facecolor="0.5", alpha=0.95, edgecolor="0.15", label="quasar"),
+        plt.Line2D([], [], color="0.1", lw=1.3, ls="-", label="dust free"),
+        plt.Line2D([], [], color="0.1", lw=1.3, ls="--", label="DTM"),
+    ]
+    # Moved out of the low-mass panel's lower left, which now carries the
+    # band label, and into the high-mass panel: escape saturates there, so
+    # its violins sit against the top spine and the whole lower half of that
+    # panel is empty.
+    axes[0, ncol - 1].legend(handles=handles, loc="lower right", fontsize=7.4,
+                             handlelength=1.3, borderpad=0.30, labelspacing=0.26)
+
+    # bottom/left raised from 0.09/0.075 for the same reason as the mass
+    # grid: saved without bbox_inches="tight", so at the enlarged type the
+    # old bottom margin (~0.23in) clipped the Redshift label off the canvas.
+    # Raised again once the tick labels were rotated (roughly twice as tall
+    # as laid flat), then trimmed back from 0.30 to leave just the room the
+    # rotated labels plus the axis label actually need.
+    # top < 1 by half a tick label: with ylim ending exactly at F_ESC_ISM the
+    # topmost tick label is centred on the top spine, so it needs room above
+    # it or its upper half is clipped off the canvas.
+    fig.subplots_adjust(left=0.095, right=0.99, bottom=0.255, top=0.965)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "fig21f_bh_activity_fesc_violin_massgrid.png"
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))
+    plt.close(fig)
+    print(f"[write] {out}", flush=True)
+
+    import shutil
+
+    text_fig = ROOT / "text" / "fig" / "fig21f_bh_activity_fesc_violin_massgrid.pdf"
+    shutil.copy2(out.with_suffix(".pdf"), text_fig)
+    print(f"[sync] {text_fig}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", action="store_true",
+                        help="Dust vs dust-free version of the figure.")
+    parser.add_argument("--mass-grid", action="store_true",
+                        help="Diagnostic: repeat the left panel in every mass band.")
+    parser.add_argument("--mode-diff", action="store_true",
+                        help="Standalone version of the right panel, dust free vs DTM.")
+    parser.add_argument("--violin", action="store_true",
+                        help="Full f_esc distributions, kinetic vs quasar, reference band.")
+    parser.add_argument("--violin-mass-grid", action="store_true",
+                        help="The violin figure repeated in every mass band.")
+    parser.add_argument("--force", action="store_true", help="Rebuild the cache.")
+    args = parser.parse_args()
+    if args.compare:
+        plot_compare(build_compare_cache(force=args.force))
+    elif args.mass_grid:
+        plot_mass_grid(build_cache(force=args.force))
+    elif args.mode_diff:
+        plot_mode_diff(build_cache(force=args.force))
+    elif args.violin:
+        plot_violin(build_cache(force=args.force))
+    elif args.violin_mass_grid:
+        plot_violin_mass_grid(build_cache(force=args.force))
+    else:
+        plot(build_cache(force=args.force))
+
+
+if __name__ == "__main__":
+    main()

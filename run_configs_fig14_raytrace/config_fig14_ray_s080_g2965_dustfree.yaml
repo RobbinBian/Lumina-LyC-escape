@@ -1,0 +1,70 @@
+--- !ionization
+
+verbose: false
+
+# Input / Output paths
+init_file: /home/yuanbian/orcd/pool/LyC/fig14_raytrace/ics/snap080/colt_080_g2965.hdf5
+
+output_dir: /home/yuanbian/orcd/pool/LyC/fig14_raytrace/output
+output_base: fig14_ray_s080_g2965_dustfree
+
+# Source / dust models
+source_file_Z_age: /home/yuanbian/project/LyC/colt_tables/bpass-spectra-bin-imf_chab100.hdf5
+cached_source_file_Z_age: /dev/shm/colt_cache/spec_Z_age_cache.hdf5
+dust_model: /home/yuanbian/project/LyC/colt_tables/MW_WeingartnerDraine.hdf5
+
+# Physical / numerical
+cosmological: true                                # Indicates whether the simulation is cosmological
+dust_to_metal: 0
+j_exp: 0.75                                       # Luminosity boosting exponent
+metal_ions: false                                 # Include all metal ions
+helium_ions: true                                 # Include all helium ions
+ion_bins: true                                    # Include all active ion bins
+max_bin_dex: 0.1                                  # Minimum frequency bin width in dex
+
+use_internal_energy: true
+
+n_photons_per_star: 500
+n_photons_max: 3000000
+max_iter: 1                                       # Maximum number of iterations
+max_error: 0.001                                  # Relative error for convergence
+
+# Output flags
+output_abundances: false                          # Output abundances (x_HI etc)
+output_photoheating: false                        # Output photoheating rates
+
+# Information about escape
+output_stars: true                                # Output star emission and escape
+spherical_escape: true                            # Photons escape from a sphere
+escape_radius_bbox: 0.5                           # Escape radius relative to the bbox
+emission_radius_bbox: 0.5                         # Emission radius relative to the bbox
+
+# Cameras & maps
+poly_cameras: eight
+
+# Maps (disabled for bulk run — rerun selected halos for maps later)
+output_map: true
+n_side_map: 10
+
+# Radial averages
+output_radial_avg: false                          # Output angle-averaged radial surface brightness
+# radial_avg_radius_bbox: 0.75                      # Radial average radius relative to the bbox (2 Rvir)
+# n_radial_avg_pixels: 100                          # Number of radial pixels for radial avgs
+
+# Angular (mu) binning (disabled for bulk run — rerun selected halos later)
+output_mu: true
+n_mu: 100
+output_mu2: true
+# output_flux_mu: true
+mu_north: [0.802306453, 0.5968740982, -0.006757690492]
+avoid_edges: false                                # Allow stars in edge cells (avoids "out of range" failures)
+# Fig. 14 camera-image overrides
+camera_north: [0.802306453, 0.5968740982, -0.006757690492]
+n_pixels: 160
+image_radius_bbox: 0.5
+output_escape_fractions: true
+output_bin_escape_fractions: true
+output_images: true
+output_bin_images: true
+output_mcrt_emission: true
+output_photons: false
