@@ -1,6 +1,8 @@
 # Catalog Format
 
-Website documentation draft, moved from the manuscript. This describes the current internal `catalogs_newgc` inputs; check the public release schema before publishing.
+This describes the current internal `catalogs_newgc` inputs; check the public release schema before publishing. Generation and analysis-use instructions are in [newgc_workflow.md](newgc_workflow.md).
+
+Use the complete-snapshot newgc products. The former blanket exclusion of snapshots 074, 102, 106, and 111 based on old incomplete inputs is superseded; apply field/aperture selections appropriate to the analysis.
 
 ## Membership
 

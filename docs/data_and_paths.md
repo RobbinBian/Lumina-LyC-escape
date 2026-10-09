@@ -1,6 +1,8 @@
 # External data and path configuration
 
-The code is archived with original paths intact. Adapt paths explicitly before running a clone.
+The code is archived with original paths intact. Adapt paths explicitly before running a clone. Use [newgc_workflow.md](newgc_workflow.md) for current complete-snapshot generation and analysis instructions.
+
+Pass matching `tables_newgc` and `catalogs_newgc` overrides to generation, merge, and outside-source correction. The generic defaults in `config.py` still point to `tables/` and `catalogs/`; they do not select the newgc campaign automatically.
 
 | Requirement | Original configuration/location |
 | --- | --- |

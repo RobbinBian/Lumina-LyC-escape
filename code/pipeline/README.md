@@ -8,76 +8,26 @@ Each halo is processed individually using the COLT Monte Carlo radiative transfe
 
 ---
 
-## Pipeline Modes / Pipeline 模式
+## Current catalogs_newgc workflow / 当前生成流程
 
-### Streaming Pipeline (Recommended / 推荐)
+Start with [the current newgc workflow guide](../../docs/newgc_workflow.md). It documents the complete-snapshot input routing, `rebuild_runlists_newgc.py`, the streaming COLT pipeline, merging, outside-source corrections, and later recovery/publication steps used for `catalogs_newgc`.
 
-`pipeline_halo.py` chains all steps for each halo sequentially — intermediate files are deleted immediately after processing to minimize disk usage.
+当前应使用完整 snapshot 对应的 `catalogs_newgc` 流程。snap074、snap102、snap106、snap111 不再沿用旧版数据不完整时的默认排除建议。当前代码及分析口径见上面的 newgc 使用说明。
 
-`pipeline_halo.py` 将每个 halo 的全部步骤串联执行，处理完立即删除中间文件，最小化磁盘占用：
-
-```
-select_halos → runlist_snapXXX.tsv
-    ↓
-pipeline_halo.py --dtm both (SLURM array, each task processes multiple halos):
-    per halo:  build IC → compute L → run COLT (DTM=auto) → run COLT (DTM=0) → extract ×2 → delete IC
-    → partial catalog HDF5 ×2 (one for dtm, one for dustfree)
-    ↓
-pipeline_halo.py --merge --dtm both
-    → catalogs/ion_XXX_dtm.hdf5
-    → catalogs/ion_XXX_dustfree.hdf5
-    ↓ (optional)
-make_public_catalog.py
-    → catalogs/public_release_ion_XXX.hdf5 (scalar fields only, lightweight)
+```text
+Official complete snapshots + matching group catalogs
+  -> config.py / refresh_simtree.sh
+  -> rebuild_runlists_newgc.py -> tables_newgc/runlist_snapNNN.npy
+  -> pipeline_halo.py / pipeline_halo.slurm
+       build IC -> compute L -> COLT (dust + dustfree) -> partial catalogs
+  -> pipeline_halo.py --merge -> catalogs_newgc/ion_NNN_{dtm,dustfree}.hdf5
+  -> correct_outside_stars.py + applicable RT recovery/publication/audits
+  -> current analysis and plotting scripts
 ```
 
-**Submission / 提交：**
-```bash
-# 1. Select halos (submit as SLURM job for large snapshots, needs 24-48 GB RAM)
-#    筛选 halo（大 snap 需要 24-48 GB 内存，提交为 SLURM job）
-#    For standard path (auto-detected): / 标准路径（自动选择）：
-python select_halos.py --snap 121
-#    For new subfind snapshots (066/080/097/116): / 新 subfind 快照：
-python select_halos.py --snap 66 --simpath /orcd/data/mvogelsb/001/Lumina/500cMpc_new_subfind
+Always pass the same `--tables-dir` and `--catalogs-dir` to the Python generation, merge, and correction commands. The Slurm wrapper accepts `TABLES_DIR` and `CATALOGS_DIR` through `--export`. Generic defaults still point to `tables/` and `catalogs/`.
 
-# 2. Submit streaming pipeline (recommended: dust + dustfree in one job)
-#    提交 streaming pipeline（推荐：一次跑 dust + dustfree）
-sbatch --export=ALL,SNAP=121,DTM=both --time=12:00:00 --partition=ou_mki,mit_normal pipeline_halo.slurm
-
-# 3. Merge partial catalogs after all tasks complete / 全部完成后 merge partial catalogs
-#    (submit as SLURM job, not on login node! / 提交为 SLURM job，不要在登录节点跑！)
-sbatch --job-name=merge121 --partition=ou_mki,mit_normal --time=02:00:00 --mem=64G --cpus-per-task=4 \
-  --wrap "$HOME/.conda/envs/astro/bin/python -u pipeline_halo.py --snap 121 --merge --dtm both"
-
-# 4. (Optional) Generate lightweight public release catalog
-#    （可选）生成公开发布版轻量 catalog
-python make_public_catalog.py --snap 121
-```
-
-**Options / 选项：**
-```bash
-# Run dust-only or dustfree-only / 只跑有尘埃或只跑无尘埃
-sbatch --export=ALL,SNAP=121,DTM=auto --time=12:00:00 --partition=ou_mki,mit_normal pipeline_halo.slurm
-sbatch --export=ALL,SNAP=121,DTM=0 --time=12:00:00 --partition=ou_mki,mit_normal pipeline_halo.slurm
-
-# Only process halos with existing IC files (when disk is full)
-# 只处理已有 IC 文件的 halo（磁盘满时）
-sbatch --export=ALL,SNAP=121,DTM=both,EXISTING_ONLY=1 --time=12:00:00 pipeline_halo.slurm
-
-# Smaller array to fit MaxSubmitJobLimit (200 tasks instead of 446)
-# 缩小 array 以适应 MaxSubmitJobLimit（200 个 task 而非 446）
-sbatch --export=ALL,SNAP=121,DTM=both,NUM_TASKS_TOTAL=446,SKIP_PHASE2=1 \
-  --time=12:00:00 --partition=ou_mki,mit_normal --array=0-199 pipeline_halo.slurm
-
-# Cleanup task: single task processes ALL remaining halos (reads done logs, skips completed)
-# 清扫任务：单个 task 处理所有剩余 halo（读取 done log，跳过已完成的）
-sbatch --export=ALL,SNAP=121,DTM=both,NUM_TASKS_TOTAL=1 \
-  --time=24:00:00 --partition=ou_mki --array=0 pipeline_halo.slurm
-
-# Resubmit individual failed tasks (keeps block-cyclic assignment stable)
-# 重新提交个别失败的 task（保持 block-cyclic 分配稳定）
-sbatch --export=ALL,SNAP=121,DTM=both,NUM_TASKS_OVERRIDE=4460 --array=10,42 pipeline_halo.slurm
-```
+The operational notes below retain historical examples. For the current input paths, runlist generation, snapshot set, and stellar-mass interpretation, use the linked newgc guide and current `config.py`.
 
 ---
 
@@ -292,61 +242,15 @@ ion_121_dtm.hdf5
     └── m_init_star       (P,)    float64  [Msun] Initial stellar mass / 初始恒星质量
 ```
 
-### `M_stars` Provenance / `M_stars` 来源与修正记录
+### Current `M_stars` provenance / 当前恒星质量定义
 
-`M_stars` is the current stellar mass in units of `1e10 Msun/h`. For most catalogs it is copied from the FoF group catalog field `GroupMassType[:,4]`. For snapshots 074, 102, 106, and 111, the merged catalogs were updated after a consistency check showed that the raw FoF `GroupMassType[:,4]` definition was not the cleanest quantity for stellar-mass binning.
+In the current `catalogs_newgc` products, `M_stars` is the FoF stellar mass from the matching group catalog's `GroupMassType[:,4]`, in `1e10 Msun/h`. See `merge_catalog.get_halo_properties` and [the catalog format](../../docs/catalog_format.md). Stellar mass inside `R200` is a distinct aperture used explicitly by analyses that require it.
 
-`M_stars` 是当前恒星质量，单位为 `1e10 Msun/h`。大多数 catalog 中它直接来自 FoF group catalog 的 `GroupMassType[:,4]`。对 snap074、102、106、111，我们在一致性检查后做了 post-merge 更新，因为原始 FoF `GroupMassType[:,4]` 不是最适合做 stellar-mass binning 的干净定义。
+当前 `M_stars` 使用对应 group catalog 的 FoF 恒星质量。不要再按旧说明只对 snap074、102、106、111 改写质量口径，或因为旧版输入不完整而把这四个 snapshot 整批排除。
 
-The corrected definition is:
+The earlier zero-mass statistics, PartType4 replacement recipe, and nine-snapshot restriction described incomplete/older inputs and are superseded. The current analysis sequence includes `024, 036, 048, 057, 066, 074, 080, 086, 092, 097, 102, 106, 111, 116, 121`.
 
-修正后的定义是：
-
-- Sum `PartType4/Masses` for particles with `GFM_StellarFormationTime > 0`.
-- Select particles within periodic distance `r <= Group_R_Crit200` from `GroupPos`.
-- Keep the catalog unit `1e10 Msun/h`.
-- Preserve the original FoF value as `M_stars_groupcat_original`.
-
-Important interpretation:
-
-重要解释：
-
-- This is not a snap86-like merge misalignment. The affected catalogs had valid row alignment.
-- `GroupLenType[:,4] > 0` does not necessarily mean formed stars are present; PartType4 also contains wind/non-stellar entries with `GFM_StellarFormationTime <= 0`.
-- In all corrected snapshots, rows with original `M_stars == 0` did not become positive under the strict formed-star definition (`0 -> positive = 0`). Some originally positive rows became zero because the original value included material that is not a formed star inside `R200`.
-- Mstar-based figures/bins should use the corrected `M_stars`. If needed, compare against `M_stars_groupcat_original` for provenance checks.
-
-Correction command:
-
-修正命令：
-
-```bash
-python code/pipeline/recompute_mstars_parttype4.py --snaps 74 102 106 111 --group-chunk 5000
-```
-
-Use a smaller `--group-chunk` for lower-redshift snapshots if memory is tight. The 2026-06-24 run used smaller chunks after an initial OOM with the old 200k default; verified peak RSS was about 10.4 GB for snap102, 9.3 GB for snap106, and 8.4 GB for snap111.
-
-如果内存紧张，可以继续降低 `--group-chunk`。2026-06-24 这次修正是在旧的 200k chunk 触发 OOM 后改用小 chunk 完成的；验证到的峰值内存约为 snap102 10.4 GB、snap106 9.3 GB、snap111 8.4 GB。
-
-Verification summary after correction:
-
-修正后的验证摘要：
-
-| Snap | Variant | Rows | Zero original | Zero corrected | Changed | Sum original -> corrected |
-|------|---------|------|---------------|----------------|---------|----------------------------|
-| 074 | dtm/dustfree | 13,368,438 | 6,975,556 | 7,289,279 | 1,408,250 | 7.718485e3 -> 6.661208e3 |
-| 102 | dtm | 18,375,452 | 5,110,587 | 5,615,211 | 2,941,092 | 3.519655e4 -> 3.164362e4 |
-| 102 | dustfree | 18,372,624 | 5,107,865 | 5,612,411 | 2,941,014 | 3.519652e4 -> 3.164361e4 |
-| 106 | dtm/dustfree | 19,823,420 | 6,174,178 | 6,598,289 | 3,029,429 | 4.293369e4 -> 3.881278e4 |
-| 111 | dtm/dustfree | 28,663,018 | 13,532,388 | 14,143,647 | 3,426,520 | 5.309298e4 -> 4.818183e4 |
-
-All corrected `M_stars` arrays were verified to have no negative values and no NaNs. The catalog attrs include `M_stars_recomputed_from_parttype4=True` and `M_stars_groupcat_original_dataset="M_stars_groupcat_original"` for corrected files.
-
-Analysis-use note: snap074, snap102, snap106, and snap111 should be excluded from stellar-mass-dependent diagnostic figures unless the zero-stellar-mass population is explicitly part of the analysis. Both the original FoF-provenance values and the stricter PartType4-in-`R200` values contain many `M_stars == 0` rows. This is not a row-alignment or merge-corruption problem, but mixing these snapshots into `M_stars` percentile or `M_stars`-binned figures can create misleading jumps. Current paper figures that depend on `M_stars` therefore use the clean merged set `024, 036, 048, 057, 080, 092, 097, 116, 121`.
-
-所有修正后的 `M_stars` 都已验证无负值、无 NaN。修正文件的 attrs 包含 `M_stars_recomputed_from_parttype4=True` 和 `M_stars_groupcat_original_dataset="M_stars_groupcat_original"`。
-
-分析使用说明：除非研究问题本身就是这些 `M_stars == 0` halo，否则 snap074、snap102、snap106、snap111 不应进入依赖恒星质量的诊断图。它们的原始 FoF 来源值和更严格的 `R200` 内 PartType4 formed-star 质量都会留下大量 `M_stars == 0` 行。这不是行错位或 merge 损坏，但把这些 snapshot 混进 `M_stars` 分位数图或按 `M_stars` 分 bin 的图，会产生误导性的跳变。因此当前文章里依赖 `M_stars` 的图默认使用干净 merged 集合：`024, 036, 048, 057, 080, 092, 097, 116, 121`。
+For a logarithmic mass plot, apply and report the required finite/positive-mass row selection using the intended aperture. For other analyses, choose the selection appropriate to the research question; there is no automatic four-snapshot exclusion. The historical `recompute_mstars_parttype4.py` utility is not a mandatory correction stage for fresh newgc catalogs. Historical aperture-restoration and recovery scripts remain available for the products to which they apply.
 
 **Indexing / 索引方式：**
 
@@ -466,38 +370,23 @@ sbatch --export=ALL,SNAP=121,DTM=both pipeline_halo.slurm
 
 ## Configuration / 配置文件
 
-Key parameters in `pipeline/config.py` / `pipeline/config.py` 关键参数：
+The authoritative paths and parameters are in `config.py`.
 
-```python
-# Simulation data paths (auto-selected by get_simpath(snap))
-# 模拟数据路径（由 get_simpath(snap) 自动选择）
-SIMPATH_Z_HIGH       # snap 0-121 (z≥5): Flagship_new/output
-SIMPATH_Z_LOW        # snap 122+ (z<5): Flagship_below_z_4p75_new/output
-SIMPATH_NEW_SUBFIND  # snap 066,080,097,116: 500cMpc_new_subfind (updated group catalogs)
+| Setting | Current meaning |
+| --- | --- |
+| `LUMINA_Z_HIGH` | Official `Lumina_above_z_4p75` tree under `/orcd/data/mvogelsb/005/Lumina` |
+| `LUMINA_Z_LOW` | Official `Lumina_below_z_4p75` tree under the same parent |
+| `SIMPATH_Z_HIGH`, `SIMPATH_Z_LOW` | Owned flat views in `simtree/above` and `simtree/below` |
+| `get_simpath(snap)` | Selects the above tree for `snap <= 121` and the below tree for later snapshots |
+| `GROUPCAT_Z_HIGH`, `GROUPCAT_Z_LOW` | Official `group_files/` directories |
+| `CODE_BASE`, `POOL_BASE` | Project and large-data roots |
+| `ICS_DIR`, `OUTPUT_DIR`, `CONFIG_DIR` | IC, temporary COLT output, and generated configuration directories |
+| `TABLES_DIR`, `CATALOGS_DIR` | Generic defaults; explicitly override with matching newgc state and output directories |
+| `COLT_EXE`, `BPASS_FILE`, `DUST_MODEL` | External executable, spectral table, and dust table |
 
-get_simpath(snap)    # Returns correct path based on snapshot number / 根据 snap 编号返回正确路径
+The former `Flagship_new/output` and snapshot-specific `500cMpc_new_subfind` routing examples are obsolete for this workflow. Rebuild runlists with `rebuild_runlists_newgc.py` against the current routing. Keep the snapshot, group catalog, runlist, IC, and partial-catalog versions consistent.
 
-ICS_DIR       # IC file directory (pool, temporary) / IC 文件目录（pool，临时）
-OUTPUT_DIR    # COLT output directory (temporary, auto-cleaned in streaming mode) / COLT output 目录（临时）
-CATALOGS_DIR  # Final catalog directory (pool, ~230 GB/snap) / 最终 catalog 目录
-TABLES_DIR    # Runlist directory / runlist 目录
-COLT_EXE      # COLT executable path / COLT 可执行文件路径
-COLT_TEMPLATE # COLT config template path / COLT config 模板路径
-RMAX_FACTOR   # IC extraction radius = RMAX_FACTOR × R_200 (default 2.0) / IC 提取半径
-N_SIDE_MAP    # HEALPix resolution (default 10) / HEALPix 分辨率
-```
-
-**Simulation paths / 模拟路径：**
-
-| Snapshot range / 快照范围 | Path / 路径 | Notes / 备注 |
-|------|------|------|
-| 0–121 (z ≥ 5) | `Flagship_new/output` | Original particle + group data / 原始粒子+群组数据 |
-| 122+ (z < 5) | `Flagship_below_z_4p75_new/output` | Lower redshift extension / 低红移扩展 |
-| 066, 080, 097, 116 | `500cMpc_new_subfind` | Updated subfind catalogs (different halo definitions, need separate runlists) / 更新后的 subfind catalog（不同 halo 定义，需要单独的 runlist） |
-
-**Important / 重要：** Snapshots 066/080/097/116 use a different group catalog with updated halo definitions. Their runlists are **NOT compatible** with the original path — must regenerate with `select_halos.py --simpath=<new_subfind_path>`.
-
-snap 066/080/097/116 使用了不同的群组 catalog（更新后的 halo 定义），其 runlist 与原路径**不兼容**，必须用 `select_halos.py --simpath=<新路径>` 重新生成。
+旧路径和旧版 halo 编号不能与当前 newgc 输入混用。`refresh_simtree.sh` 用于维护正式数据的平面视图；新一轮生成须使用匹配的 runlist 和执行状态。
 
 ---
 

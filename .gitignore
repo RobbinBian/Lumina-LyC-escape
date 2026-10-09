@@ -52,3 +52,9 @@ venv/
 *.mp4
 # Local credentials/configuration must not be committed
 /config.local.*
+
+# Current newgc campaign outputs
+/catalogs_newgc/
+/ics_newgc/
+/output_newgc/
+/run_configs_newgc/

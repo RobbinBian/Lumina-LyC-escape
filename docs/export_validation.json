@@ -3,13 +3,62 @@
     "shell": 239,
     "python": 398,
     "notebooks": 12,
-    "source_files": 717,
-    "exported_source_bytes": 6877571
+    "source_files": 718,
+    "exported_source_bytes": 6880769
   },
   "syntax_findings": [],
   "credential_pattern_findings": [],
   "all_manifest_checksums_match": true,
   "all_files_below_100_MiB": true,
   "scientific_calculations_rerun": false,
-  "original_source_modified": false
+  "original_source_modified": true,
+  "current_workflow": "docs/newgc_workflow.md",
+  "obsolete_snapshot_exclusions_removed": [
+    74,
+    102,
+    106,
+    111
+  ],
+  "original_source_changes": [
+    "code/pipeline/README.md",
+    "docs/catalog_format.md",
+    "docs/newgc_workflow.md"
+  ],
+  "scientific_source_modified": false,
+  "newgc_documentation_checks": {
+    "manifest_entries_verified": 718,
+    "production_sources_identical": [
+      "config.py",
+      "refresh_simtree.sh",
+      "rebuild_runlists_newgc.py",
+      "build_ics.py",
+      "compute_L.py",
+      "colt_thesan_xl.py",
+      "run_colt.py",
+      "pipeline_halo.py",
+      "pipeline_halo.slurm",
+      "merge_catalog.py",
+      "correct_outside_stars.py",
+      "restore_mstars_fof_aperture.py",
+      "prepare_rt_recovery.py",
+      "run_recovery_campaign_task.py",
+      "prepare_rt_recovery_retry.py",
+      "build_recovery_union.py",
+      "prepare_recovered_catalog.py",
+      "merge_recovered_catalog.py",
+      "publish_complete_recovery.py",
+      "audit_published_recovery.py",
+      "revalidate_published_recovery.py"
+    ],
+    "current_analysis_includes_snapshots": [
+      74,
+      102,
+      106,
+      111
+    ],
+    "relative_links_checked": 12,
+    "bash_examples_syntax_checked": 4,
+    "documented_cli_options_verified": true,
+    "scientific_computations_rerun": false
+  }
 }

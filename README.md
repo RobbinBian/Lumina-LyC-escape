@@ -4,6 +4,14 @@ Analysis and plotting scripts, HPC workflows, catalog construction, and COLT ini
 
 This repository archives the working research code as exported on 2026-10-08. Scientific scripts retain their original contents and project-relative paths. Notebook outputs are cleared in this copy. The original working directory and Git history are separate from this clean code repository.
 
+## Current production workflow
+
+**Use [the catalogs_newgc generation and analysis guide](docs/newgc_workflow.md).** The snapshot inputs are now complete. The old README instruction to exclude snapshots 074, 102, 106, and 111 from stellar-mass analyses is superseded.
+
+**当前使用完整 snapshot 对应的 `catalogs_newgc` 流程。** 生成代码从 `code/pipeline/rebuild_runlists_newgc.py` 开始，通过 `pipeline_halo.py` / `pipeline_halo.slurm` 执行 IC、COLT 和合并，再进行适用的校正、恢复与检查。生成、合并和校正阶段均显式指定匹配的 `tables_newgc` 和 `catalogs_newgc` 路径。
+
+The current production scripts were already included in this repository; the workflow guide identifies their roles and corrects the older documentation. The current analysis snapshot set includes all four snapshots named above. `M_stars` is FoF stellar mass; R200-aperture stellar mass is a separately specified quantity.
+
 ## Repository layout
 
 | Path | Contents |
@@ -24,10 +32,10 @@ Main workflow:
 
 ```text
 LUMINA snapshots and group catalogs
-  -> select_halos.py / runlists
+  -> rebuild_runlists_newgc.py / tables_newgc runlists
   -> build_ics.py / COLT input preparation
   -> compute_L.py / run_colt.py (or pipeline_halo.py)
-  -> catalog merging and validation
+  -> catalogs_newgc merging, corrections, recovery, and validation
   -> analysis, notebooks, and figure scripts
 ```
 
@@ -58,11 +66,11 @@ Do not launch an archived job unchanged against an existing production directory
 
 ## Workflow entry points
 
-The detailed commands and historical operation notes are in [code/pipeline/README.md](code/pipeline/README.md), and the shell aliases are documented in [code/LYC_COMMANDS.md](code/LYC_COMMANDS.md).
+Start with [the current newgc workflow](docs/newgc_workflow.md). Additional operational and historical notes are in [code/pipeline/README.md](code/pipeline/README.md), and the shell aliases are documented in [code/LYC_COMMANDS.md](code/LYC_COMMANDS.md).
 
 | Stage | Files |
 | --- | --- |
-| Select halos | `code/pipeline/select_halos.py`, `select_halos.slurm` |
+| Select halos against current inputs | `code/pipeline/rebuild_runlists_newgc.py` |
 | Prepare COLT inputs | `code/pipeline/build_ics.py`, `colt_thesan_xl.py`, `build_ics.slurm` |
 | Luminosity and radiative transfer | `compute_L.py`, `run_colt.py` and their Slurm scripts |
 | Streaming per-halo workflow | `pipeline_halo.py`, `pipeline_halo.slurm`, `submit_pipeline.sh` |
